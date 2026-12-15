@@ -1,3 +1,19 @@
+<h1 align="center">xwall-meta</h1>
+
+> **This is an independent fork** of the upstream Meta-branch proxy core with
+> integrated support for the [xwall](https://github.com/redwall-core/xwall)
+> transport protocol. It is **not affiliated with MetaCubeX** and is distributed
+> under the terms of the **GNU General Public License v3.0** (see [LICENSE](LICENSE)).
+>
+> **See [README.xwall.md](README.xwall.md) for fork documentation, downloads,
+> and instructions on substituting the core in desktop clients such as
+> Clash Verge Rev.**
+>
+> The text below is the original upstream README, kept verbatim to minimize
+> the diff with upstream.
+
+---
+
 <h1 align="center">
   <img src="Meta.png" alt="Meta Kennel" width="200">
   <br>Meta Kernel<br>

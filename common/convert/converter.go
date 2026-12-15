@@ -2,12 +2,16 @@ package convert
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/metacubex/mihomo/log"
 )
@@ -719,6 +723,181 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 				proxies = append(proxies, mieru)
 			}
+
+		case "xwall":
+			// xwall://<psk>@<host>:<port>?pbk=<pub>&path=<path>[&split_path=<path>][&sni=name][&mode=stream|split|packet-up][&fp=chrome|firefox|safari|randomized][&pool=2][&idle=120s][&h2_streams=1][&dl=host:port][&dl_sni=name][&pcs=sha256hex][&dl_pcs=sha256hex][&cipher=aes-256-gcm]#<NodeName>
+			link, err := url.Parse(line)
+			if err != nil {
+				continue
+			}
+			if link.User == nil || link.User.Username() == "" {
+				continue
+			}
+			if _, hasPass := link.User.Password(); hasPass {
+				continue
+			}
+			if link.Path != "" && link.Path != "/" {
+				continue
+			}
+			if link.Host == "" {
+				continue
+			}
+			server, portStr, err := net.SplitHostPort(link.Host)
+			if err != nil || server == "" {
+				continue
+			}
+			portNum, err := strconv.Atoi(portStr)
+			if err != nil || portNum < 1 || portNum > 65535 {
+				continue
+			}
+			query, qerr := url.ParseQuery(link.RawQuery)
+			if qerr != nil {
+				continue
+			}
+			validQuery := true
+			for k, vals := range query {
+				switch k {
+				case "pbk", "sni", "path", "split_path", "mode", "fp", "pool", "idle", "h2_streams", "dl", "cipher", "pcs", "dl_sni", "dl_pcs":
+				default:
+					validQuery = false
+				}
+				if len(vals) > 1 {
+					validQuery = false
+				}
+				if !validQuery {
+					break
+				}
+			}
+			if !validQuery {
+				continue
+			}
+			pbk := query.Get("pbk")
+			if pbk == "" {
+				continue
+			}
+			psk := link.User.Username()
+			pskBytes, pskOK := decodeBase64urlKey(psk, 32)
+			pbkBytes, pbkOK := decodeBase64urlKey(pbk, 32)
+			if !pskOK || !pbkOK || !validXwallPSKEntropy(pskBytes) || !validXwallContributoryPublicKey(pbkBytes) {
+				continue
+			}
+			path := query.Get("path")
+			if !validXwallHTTPPath(path) {
+				continue
+			}
+			sni := query.Get("sni")
+			if sni != "" && !validXwallSNI(sni) {
+				continue
+			}
+			if sni == "" {
+				if _, err := netip.ParseAddr(server); err == nil {
+					continue
+				}
+				if !validXwallSNI(strings.ToLower(strings.TrimSuffix(server, "."))) {
+					continue
+				}
+			}
+
+			remarks := link.Fragment
+			if remarks == "" {
+				remarks = fmt.Sprintf("%s:%s", server, portStr)
+			}
+			name := uniqueName(names, remarks)
+
+			xwall := make(map[string]any, 16)
+			xwall["name"] = name
+			xwall["type"] = "xwall"
+			xwall["server"] = server
+			xwall["port"] = portStr
+			xwall["psk"] = psk
+			xwall["public-key"] = pbk
+			xwall["path"] = path
+			xwall["udp"] = true
+
+			if poolStr := query.Get("pool"); poolStr != "" {
+				pool, err := strconv.Atoi(poolStr)
+				if err != nil || pool < 1 || pool > 16 {
+					continue
+				}
+				xwall["pool-size"] = pool
+			}
+
+			mode := query.Get("mode")
+			if mode != "" && mode != "stream" && mode != "split" && mode != "packet-up" {
+				continue
+			}
+			if mode != "" {
+				xwall["h2-mode"] = mode
+			}
+			isSplitFamily := mode == "split" || mode == "packet-up"
+			if splitPath := query.Get("split_path"); splitPath != "" {
+				if !isSplitFamily || !validXwallHTTPPath(splitPath) {
+					continue
+				}
+				xwall["split-path"] = splitPath
+			}
+
+			if fp := query.Get("fp"); fp != "" {
+				switch fp {
+				case "chrome", "firefox", "safari", "randomized":
+					xwall["client-fingerprint"] = fp
+				default:
+					continue
+				}
+			}
+			if stStr := query.Get("h2_streams"); stStr != "" {
+				streams, serr := strconv.Atoi(stStr)
+				if serr != nil || streams < 1 || streams > 4 {
+					continue
+				}
+				xwall["h2-streams"] = streams
+			}
+			if rawCipher := query.Get("cipher"); rawCipher != "" {
+				cipher := strings.ToLower(strings.TrimSpace(rawCipher))
+				switch cipher {
+				case "chacha20-poly1305", "aes-256-gcm", "aes-128-gcm":
+					xwall["cipher"] = cipher
+				default:
+					continue
+				}
+			}
+			if idle := query.Get("idle"); idle != "" {
+				d, ierr := time.ParseDuration(idle)
+				if ierr != nil || d < 0 {
+					continue
+				}
+				xwall["idle-pool-timeout"] = idle
+			}
+			dl := query.Get("dl")
+			if dl != "" {
+				if !isSplitFamily || !validXwallHostPort(dl) {
+					continue
+				}
+				xwall["downlink-addr"] = dl
+			}
+			if pcs := query.Get("pcs"); pcs != "" {
+				if !validXwallCertSHA256(pcs) {
+					continue
+				}
+				xwall["tls-cert-sha256"] = pcs
+			}
+			if dlSNI := query.Get("dl_sni"); dlSNI != "" {
+				if dl == "" || !validXwallSNI(dlSNI) {
+					continue
+				}
+				xwall["downlink-sni"] = dlSNI
+			}
+			if dlPCS := query.Get("dl_pcs"); dlPCS != "" {
+				if dl == "" || !validXwallCertSHA256(dlPCS) {
+					continue
+				}
+				xwall["downlink-tls-cert-sha256"] = dlPCS
+			}
+			if sni != "" {
+				xwall["sni"] = sni
+			}
+
+			proxies = append(proxies, xwall)
 		}
 	}
 
@@ -739,4 +918,120 @@ func uniqueName(names map[string]int, name string) string {
 		names[name] = index
 	}
 	return name
+}
+
+func validXwallHTTPPath(p string) bool {
+	if len(p) < 2 || len(p) > 128 || p[0] != '/' {
+		return false
+	}
+	if strings.Contains(p, "..") || strings.Contains(p, "//") {
+		return false
+	}
+	for i := 1; i < len(p); i++ {
+		c := p[i]
+		ok := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '/' || c == '-' || c == '_' || c == '.' || c == '~'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeBase64urlKey(s string, size int) ([]byte, bool) {
+	if strings.ContainsRune(s, '=') {
+		return nil, false
+	}
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil || len(b) != size {
+		return nil, false
+	}
+	return b, true
+}
+
+func validXwallPSKEntropy(psk []byte) bool {
+	var seen [256]bool
+	distinct := 0
+	for _, v := range psk {
+		if !seen[v] {
+			seen[v] = true
+			distinct++
+		}
+	}
+	return distinct >= 12
+}
+
+func validXwallSNI(sni string) bool {
+	if len(sni) == 0 || len(sni) > 253 || sni[0] == '.' || sni[len(sni)-1] == '.' {
+		return false
+	}
+	if _, err := netip.ParseAddr(sni); err == nil {
+		return false
+	}
+	for _, label := range strings.Split(sni, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validXwallHostPort(addr string) bool {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	return err == nil && port >= 1 && port <= 65535
+}
+
+func validXwallCertSHA256(pin string) bool {
+	if len(pin) != 64 {
+		return false
+	}
+	for i := 0; i < len(pin); i++ {
+		c := pin[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+var xwallX25519ValidationPrivateKey = [32]byte{
+	0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d,
+	0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2, 0x66, 0x45,
+	0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a,
+	0xb1, 0x77, 0xfb, 0xa5, 0x1d, 0xb9, 0x2c, 0x2a,
+}
+
+func validXwallContributoryPublicKey(pub []byte) bool {
+	curve := ecdh.X25519()
+	remote, err := curve.NewPublicKey(pub)
+	if err != nil {
+		return false
+	}
+	validationKey, err := curve.NewPrivateKey(xwallX25519ValidationPrivateKey[:])
+	if err != nil {
+		return false
+	}
+	shared, err := validationKey.ECDH(remote)
+	if err != nil {
+		return false
+	}
+	for _, b := range shared {
+		if b != 0 {
+			return true
+		}
+	}
+	return false
 }

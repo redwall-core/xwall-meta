@@ -223,6 +223,13 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 			break
 		}
 		proxy, err = outbound.NewEasyTier(*easyTierOption)
+	case "xwall":
+		xwallOption := &outbound.XwallOption{BasicOption: basicOption}
+		err = decoder.Decode(mapping, xwallOption)
+		if err != nil {
+			break
+		}
+		proxy, err = outbound.NewXwall(*xwallOption)
 	default:
 		return nil, fmt.Errorf("unsupport proxy type: %s", proxyType)
 	}

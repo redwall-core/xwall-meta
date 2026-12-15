@@ -100,15 +100,56 @@ func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils
 	bp.healthCheck.registerHealthCheckTask(url, expectedStatus, filter, interval)
 }
 
+func closeEvictedXwallProxies(oldProxies, newProxies []C.Proxy) {
+	if len(oldProxies) == 0 {
+		return
+	}
+	kept := make(map[C.ProxyAdapter]struct{}, len(newProxies))
+	for _, p := range newProxies {
+		if p != nil && p.Type() == C.Xwall {
+			if a := p.Adapter(); a != nil {
+				kept[a] = struct{}{}
+			}
+		}
+	}
+	seen := make(map[C.ProxyAdapter]struct{})
+	var toClose []C.ProxyAdapter
+	for _, p := range oldProxies {
+		if p == nil || p.Type() != C.Xwall {
+			continue
+		}
+		a := p.Adapter()
+		if a == nil {
+			continue
+		}
+		if _, stillUsed := kept[a]; stillUsed {
+			continue
+		}
+		if _, dup := seen[a]; dup {
+			continue
+		}
+		seen[a] = struct{}{}
+		toClose = append(toClose, a)
+	}
+	for _, a := range toClose {
+		go func(ad C.ProxyAdapter) {
+			_ = ad.Close()
+		}(a)
+	}
+}
+
 func (bp *baseProvider) setProxies(proxies []C.Proxy) {
 	bp.mutex.Lock()
-	defer bp.mutex.Unlock()
+	oldProxies := bp.proxies
 	bp.proxies = proxies
 	bp.version += 1
 	bp.healthCheck.setProxies(proxies)
-	if bp.healthCheck.auto() {
+	autoCheck := bp.healthCheck.auto()
+	bp.mutex.Unlock()
+	if autoCheck {
 		go bp.healthCheck.check()
 	}
+	closeEvictedXwallProxies(oldProxies, proxies)
 }
 
 func (bp *baseProvider) Close() error {
@@ -177,8 +218,14 @@ func (pp *proxySetProvider) closeAllConnections() {
 }
 
 func (pp *proxySetProvider) Close() error {
+	pp.mutex.Lock()
+	oldProxies := pp.proxies
+	pp.proxies = nil
+	pp.mutex.Unlock()
 	_ = pp.baseProvider.Close()
-	return pp.Fetcher.Close()
+	err := pp.Fetcher.Close()
+	closeEvictedXwallProxies(oldProxies, nil)
+	return err
 }
 
 func NewProxySetProvider(name string, interval time.Duration, payload []map[string]any, parser resource.Parser[[]C.Proxy], vehicle P.Vehicle, hc *HealthCheck) (*ProxySetProvider, error) {

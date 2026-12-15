@@ -1,0 +1,352 @@
+package outbound
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+
+	N "github.com/metacubex/mihomo/common/net"
+	C "github.com/metacubex/mihomo/constant"
+
+	M "github.com/metacubex/sing/common/metadata"
+	"github.com/redwall-core/xwall/v2/pkg/xwallclient"
+)
+
+type Xwall struct {
+	*Base
+	option *XwallOption
+	client *xwallclient.Client
+}
+
+type XwallXDropOption struct {
+	Backend                 string `proxy:"backend,omitempty"`
+	Preset                  string `proxy:"preset,omitempty"`
+	Endpoint                string `proxy:"endpoint,omitempty"`
+	Region                  string `proxy:"region,omitempty"`
+	Bucket                  string `proxy:"bucket,omitempty"`
+	Prefix                  string `proxy:"prefix,omitempty"`
+	AccessKey               string `proxy:"access-key,omitempty"`
+	SecretKey               string `proxy:"secret-key,omitempty"`
+	SessionToken            string `proxy:"session-token,omitempty"`
+	PathStyle               bool   `proxy:"path-style,omitempty"`
+	FolderID                string `proxy:"folder-id,omitempty"`
+	ClientID                string `proxy:"client-id,omitempty"`
+	ClientSecret            string `proxy:"client-secret,omitempty"`
+	RefreshToken            string `proxy:"refresh-token,omitempty"`
+	TokenURL                string `proxy:"token-url,omitempty"`
+	APIBaseURL              string `proxy:"api-base-url,omitempty"`
+	FrontingAddr            string `proxy:"fronting-addr,omitempty"`
+	FrontingPort            int    `proxy:"fronting-port,omitempty"`
+	Fingerprint             string `proxy:"fingerprint,omitempty"`
+	TLSCertSHA256           string `proxy:"tls-cert-sha256,omitempty"`
+	TokenTLSCertSHA256      string `proxy:"token-tls-cert-sha256,omitempty"`
+	SegmentBytes            int    `proxy:"segment-bytes,omitempty"`
+	SendIntervalMs          int    `proxy:"send-interval-ms,omitempty"`
+	ActivePollMs            int    `proxy:"active-poll-ms,omitempty"`
+	WakeMaxPollMs           int    `proxy:"wake-max-poll-ms,omitempty"`
+	SleepPollMs             int    `proxy:"sleep-poll-ms,omitempty"`
+	SleepAfterSec           int    `proxy:"sleep-after-sec,omitempty"`
+	Concurrency             int    `proxy:"concurrency,omitempty"`
+	MissingSegmentTimeoutMs int    `proxy:"missing-segment-timeout-ms,omitempty"`
+	SessionTTLSec           int    `proxy:"session-ttl-sec,omitempty"`
+	PollJitterPct           *int   `proxy:"poll-jitter-pct,omitempty"`
+	NightHours              string `proxy:"night-hours,omitempty"`
+	NightUTCOffset          int    `proxy:"night-utc-offset,omitempty"`
+	NightScale              int    `proxy:"night-scale,omitempty"`
+	DiscoveryMode           string `proxy:"discovery-mode,omitempty"`
+	MaxRateMbps             int    `proxy:"max-rate-mbps,omitempty"`
+}
+
+type XwallOption struct {
+	BasicOption
+	Name                  string            `proxy:"name"`
+	Transport             string            `proxy:"transport,omitempty"`
+	XDrop                 *XwallXDropOption `proxy:"xdrop,omitempty"`
+	Server                string            `proxy:"server,omitempty"`
+	Port                  int               `proxy:"port,omitempty"`
+	PSK                   string            `proxy:"psk"`
+	PublicKey             string            `proxy:"public-key,omitempty"`
+	PBK                   string            `proxy:"pbk,omitempty"`
+	SNI                   string            `proxy:"sni,omitempty"`
+	Path                  string            `proxy:"path,omitempty"`
+	SplitPath             string            `proxy:"split-path,omitempty"`
+	H2Mode                string            `proxy:"h2-mode,omitempty"`
+	Mode                  string            `proxy:"mode,omitempty"`
+	SplitMode             *bool             `proxy:"split-mode,omitempty"`
+	MaxEachPostBytes      int               `proxy:"max-each-post-bytes,omitempty"`
+	PacketUpConcurrency   int               `proxy:"packet-up-concurrency,omitempty"`
+	Fingerprint           string            `proxy:"client-fingerprint,omitempty"`
+	FingerprintAlias      string            `proxy:"fingerprint,omitempty"`
+	H2Streams             int               `proxy:"h2-streams,omitempty"`
+	Cipher                string            `proxy:"cipher,omitempty"`
+	PoolSize              int               `proxy:"pool-size,omitempty"`
+	DownlinkAddr          string            `proxy:"downlink-addr,omitempty"`
+	DownlinkSNI           string            `proxy:"downlink-sni,omitempty"`
+	TLSCertSHA256         string            `proxy:"tls-cert-sha256,omitempty"`
+	DownlinkTLSCertSHA256 string            `proxy:"downlink-tls-cert-sha256,omitempty"`
+	IdlePoolTimeout       string            `proxy:"idle-pool-timeout,omitempty"`
+	SkipCertVerify        bool              `proxy:"skip-cert-verify,omitempty"`
+	UDP                   *bool             `proxy:"udp,omitempty"`
+}
+
+// DialContext implements C.ProxyAdapter
+func (x *Xwall) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+	host := metadata.Host
+	if host == "" {
+		if !metadata.DstIP.IsValid() {
+			return nil, errors.New("xwall: destination address is empty")
+		}
+		host = metadata.DstIP.String()
+	}
+	c, err := x.client.DialTCP(ctx, host, metadata.DstPort)
+	if err != nil {
+		return nil, err
+	}
+	return NewConn(c, x), nil
+}
+
+// ListenPacketContext implements C.ProxyAdapter
+func (x *Xwall) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
+	if !x.udp {
+		return nil, errors.New("UDP is not supported")
+	}
+	pc, err := x.client.OpenUDP(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return NewPacketConn(N.NewThreadSafePacketConn(&xwallPacketConn{UDPConn: pc}), x), nil
+}
+
+// ProxyInfo implements C.ProxyAdapter
+func (x *Xwall) ProxyInfo() C.ProxyInfo {
+	info := x.Base.ProxyInfo()
+	info.DialerProxy = x.option.DialerProxy
+	return info
+}
+
+// Close implements C.ProxyAdapter
+func (x *Xwall) Close() error {
+	return x.client.Close()
+}
+
+func NewXwall(option XwallOption) (*Xwall, error) {
+	transport := strings.ToLower(strings.TrimSpace(option.Transport))
+	isXDrop := transport == "xdrop"
+
+	if !isXDrop {
+		if option.XDrop != nil {
+			return nil, errors.New("xwall: xdrop config block requires transport: xdrop")
+		}
+		if option.Server == "" {
+			return nil, errors.New("xwall: missing server")
+		}
+		if option.Port <= 0 || option.Port > 65535 {
+			return nil, fmt.Errorf("xwall: invalid port: %d", option.Port)
+		}
+	}
+	if option.PSK == "" {
+		return nil, errors.New("xwall: missing psk")
+	}
+
+	publicKey := option.PublicKey
+	if option.PBK != "" {
+		if publicKey != "" && publicKey != option.PBK {
+			return nil, errors.New("xwall: public-key and pbk conflict")
+		}
+		publicKey = option.PBK
+	}
+	if publicKey == "" {
+		return nil, errors.New("xwall: missing public-key")
+	}
+	if !isXDrop && strings.TrimSpace(option.Path) == "" {
+		return nil, errors.New("xwall: missing path")
+	}
+
+	h2Mode := strings.ToLower(strings.TrimSpace(option.H2Mode))
+	if modeAlias := strings.ToLower(strings.TrimSpace(option.Mode)); modeAlias != "" {
+		if h2Mode != "" && h2Mode != modeAlias {
+			return nil, errors.New("xwall: h2-mode and mode conflict")
+		}
+		if h2Mode == "" {
+			h2Mode = modeAlias
+		}
+	}
+	if option.SplitMode != nil {
+		splitStr := "stream"
+		if *option.SplitMode {
+			splitStr = "split"
+		}
+		if h2Mode != "" && h2Mode != splitStr {
+			return nil, errors.New("xwall: h2-mode and split-mode conflict")
+		}
+		if h2Mode == "" {
+			h2Mode = splitStr
+		}
+	}
+
+	fingerprint := strings.TrimSpace(option.Fingerprint)
+	if fpAlias := strings.TrimSpace(option.FingerprintAlias); fpAlias != "" {
+		if fingerprint != "" && !strings.EqualFold(fingerprint, fpAlias) {
+			return nil, errors.New("xwall: client-fingerprint and fingerprint conflict")
+		}
+		if fingerprint == "" {
+			fingerprint = fpAlias
+		}
+	}
+
+	var idlePoolTimeout time.Duration
+	if s := strings.TrimSpace(option.IdlePoolTimeout); s != "" {
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return nil, fmt.Errorf("xwall: invalid idle-pool-timeout %q: %w", option.IdlePoolTimeout, err)
+		}
+		if d <= 0 {
+			idlePoolTimeout = -1 // disable idle pool scale-down
+		} else {
+			idlePoolTimeout = d
+		}
+	}
+
+	udp := true
+	if option.UDP != nil {
+		udp = *option.UDP
+	}
+
+	var addr string
+	var xdropCfg *xwallclient.XDropConfig
+	if isXDrop {
+		if option.XDrop == nil {
+			return nil, errors.New("xwall: missing xdrop config block for transport xdrop")
+		}
+		xd := option.XDrop
+		xdFP := strings.TrimSpace(xd.Fingerprint)
+		if xdFP == "" {
+			xdFP = fingerprint
+		}
+		xdPin := strings.TrimSpace(xd.TLSCertSHA256)
+		if xdPin == "" {
+			xdPin = strings.TrimSpace(option.TLSCertSHA256)
+		}
+		xdropCfg = &xwallclient.XDropConfig{
+			Backend:                 xd.Backend,
+			Endpoint:                xd.Endpoint,
+			Region:                  xd.Region,
+			Bucket:                  xd.Bucket,
+			Prefix:                  xd.Prefix,
+			AccessKey:               xd.AccessKey,
+			SecretKey:               xd.SecretKey,
+			SessionToken:            xd.SessionToken,
+			PathStyle:               xd.PathStyle,
+			FolderID:                xd.FolderID,
+			ClientID:                xd.ClientID,
+			ClientSecret:            xd.ClientSecret,
+			RefreshToken:            xd.RefreshToken,
+			TokenURL:                xd.TokenURL,
+			APIBaseURL:              xd.APIBaseURL,
+			FrontingAddr:            xd.FrontingAddr,
+			FrontingPort:            xd.FrontingPort,
+			Fingerprint:             xdFP,
+			TLSCertSHA256:           xdPin,
+			TokenTLSCertSHA256:      strings.TrimSpace(xd.TokenTLSCertSHA256),
+			Preset:                  xd.Preset,
+			SegmentBytes:            xd.SegmentBytes,
+			SendIntervalMs:          xd.SendIntervalMs,
+			ActivePollMs:            xd.ActivePollMs,
+			WakeMaxPollMs:           xd.WakeMaxPollMs,
+			SleepPollMs:             xd.SleepPollMs,
+			SleepAfterSec:           xd.SleepAfterSec,
+			Concurrency:             xd.Concurrency,
+			MissingSegmentTimeoutMs: xd.MissingSegmentTimeoutMs,
+			SessionTTLSec:           xd.SessionTTLSec,
+			NightHours:              xd.NightHours,
+			NightUTCOffset:          xd.NightUTCOffset,
+			NightScale:              xd.NightScale,
+			PollJitterPct:           xd.PollJitterPct,
+			DiscoveryMode:           xd.DiscoveryMode,
+			MaxRateMbps:             xd.MaxRateMbps,
+		}
+		backendName := strings.ToLower(strings.TrimSpace(xd.Backend))
+		if backendName == "" {
+			backendName = "s3"
+		}
+		addr = "xdrop:" + backendName
+	} else {
+		addr = net.JoinHostPort(option.Server, strconv.Itoa(option.Port))
+	}
+
+	outbound := &Xwall{
+		Base: NewBase(BaseOption{
+			Name:         option.Name,
+			Addr:         addr,
+			Type:         C.Xwall,
+			ProviderName: option.ProviderName,
+			UDP:          udp,
+			TFO:          option.TFO,
+			MPTCP:        option.MPTCP,
+			Interface:    option.Interface,
+			RoutingMark:  option.RoutingMark,
+			Prefer:       option.IPVersion,
+		}),
+		option: &option,
+	}
+	outbound.dialer = option.NewDialer(outbound.DialOptions())
+
+	client, err := xwallclient.NewClient(xwallclient.Config{
+		Transport:             transport,
+		XDrop:                 xdropCfg,
+		ServerAddr:            addr,
+		DownlinkAddr:          option.DownlinkAddr,
+		DownlinkSNI:           option.DownlinkSNI,
+		ServerPubKey:          publicKey,
+		PSK:                   option.PSK,
+		SNI:                   option.SNI,
+		Path:                  option.Path,
+		SplitPath:             option.SplitPath,
+		H2Mode:                h2Mode,
+		MaxEachPostBytes:      option.MaxEachPostBytes,
+		PacketUpConcurrency:   option.PacketUpConcurrency,
+		Fingerprint:           fingerprint,
+		H2Streams:             option.H2Streams,
+		Cipher:                option.Cipher,
+		PoolSize:              option.PoolSize,
+		IdlePoolTimeout:       idlePoolTimeout,
+		TLSCertSHA256:         option.TLSCertSHA256,
+		DownlinkTLSCertSHA256: option.DownlinkTLSCertSHA256,
+		InsecureSkipVerify:    option.SkipCertVerify,
+		BaseDialer:            outbound.dialer.DialContext,
+	})
+	if err != nil {
+		return nil, err
+	}
+	outbound.client = client
+
+	return outbound, nil
+}
+
+// xwallPacketConn adapts the xwall FullCone UDP flow to the address types used
+// inside the kernel, preserving domain destinations for remote resolution.
+type xwallPacketConn struct {
+	*xwallclient.UDPConn
+}
+
+func (c *xwallPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		return c.UDPConn.WriteTo(b, a)
+	case *xwallclient.UDPAddr:
+		return c.UDPConn.WriteTo(b, a)
+	case M.Socksaddr:
+		if a.IsFqdn() {
+			return c.UDPConn.WriteTo(b, &xwallclient.UDPAddr{Host: a.Fqdn, Port: a.Port})
+		}
+		return c.UDPConn.WriteTo(b, a.UDPAddr())
+	default:
+		// xwallclient parses the host:port string form itself and forwards
+		// domain destinations without any local DNS resolution.
+		return c.UDPConn.WriteTo(b, addr)
+	}
+}

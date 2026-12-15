@@ -1,0 +1,139 @@
+name: Release xwall-meta
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag name for the release (e.g. v2.0.0)"
+        required: true
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build release binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: arm64 }
+          - { goos: windows, goarch: amd64 }
+          - { goos: windows, goarch: arm64 }
+          - { goos: darwin, goarch: amd64 }
+          - { goos: darwin, goarch: arm64 }
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          out="xwall-meta-${{ matrix.goos }}-${{ matrix.goarch }}"
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            out="${out}.exe"
+          fi
+          go build -tags with_gvisor -trimpath \
+            -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${RELEASE_TAG}' -X 'github.com/metacubex/mihomo/constant.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)' -w -s -buildid=" \
+            -o "${out}" .
+          sha256sum "${out}" > "${out}.sha256"
+          mkdir -p dist
+          mv "${out}" "${out}.sha256" dist/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish immutable GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Merge checksums and create draft release
+        run: |
+          set -euo pipefail
+          expected_files=(
+            "xwall-meta-linux-amd64"
+            "xwall-meta-linux-arm64"
+            "xwall-meta-windows-amd64.exe"
+            "xwall-meta-windows-arm64.exe"
+            "xwall-meta-darwin-amd64"
+            "xwall-meta-darwin-arm64"
+            "SHA256SUMS.txt"
+          )
+
+          (
+            cd dist
+            LC_ALL=C cat *.sha256 | sort -k2 > SHA256SUMS.txt
+            rm -f *.sha256
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          asset_paths=()
+          for f in "${expected_files[@]}"; do
+            if [ ! -s "dist/$f" ]; then
+              echo "missing or empty artifact: dist/$f" >&2
+              exit 1
+            fi
+            asset_paths+=("dist/$f")
+          done
+
+          gh release create "$TAG" "${asset_paths[@]}" \
+            --draft \
+            --verify-tag \
+            --title "$TAG" \
+            --generate-notes
+
+      - name: Verify draft assets and publish release
+        run: |
+          set -euo pipefail
+          expected_files=(
+            "xwall-meta-linux-amd64"
+            "xwall-meta-linux-arm64"
+            "xwall-meta-windows-amd64.exe"
+            "xwall-meta-windows-arm64.exe"
+            "xwall-meta-darwin-amd64"
+            "xwall-meta-darwin-arm64"
+            "SHA256SUMS.txt"
+          )
+
+          uploaded="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          for f in "${expected_files[@]}"; do
+            if ! grep -Fxq "$f" <<< "$uploaded"; then
+              echo "asset missing from draft release $TAG: $f" >&2
+              exit 1
+            fi
+          done
+
+          gh release edit "$TAG" --draft=false

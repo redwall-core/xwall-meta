@@ -309,7 +309,83 @@ func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
 }
 
 func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
+	oldProxies := tunnel.Proxies()
+	oldProviders := tunnel.Providers()
 	tunnel.UpdateProxies(proxies, providers)
+	closeReplacedXwallProxies(oldProxies, oldProviders, proxies, providers)
+}
+
+func xwallAdapter(p C.Proxy) (C.ProxyAdapter, bool) {
+	if p == nil || p.Type() != C.Xwall {
+		return nil, false
+	}
+	a := p.Adapter()
+	if a == nil {
+		return nil, false
+	}
+	return a, true
+}
+
+func collectProviderXwallAdapters(providers map[string]P.ProxyProvider, dst map[C.ProxyAdapter]struct{}) {
+	for _, pv := range providers {
+		if pv == nil {
+			continue
+		}
+		for _, p := range pv.Proxies() {
+			if a, ok := xwallAdapter(p); ok {
+				dst[a] = struct{}{}
+			}
+		}
+	}
+}
+
+func closeReplacedXwallProxies(oldProxies map[string]C.Proxy, oldProviders map[string]P.ProxyProvider, newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) {
+	if len(oldProxies) == 0 && len(oldProviders) == 0 {
+		return
+	}
+	kept := make(map[C.ProxyAdapter]struct{}, len(newProxies))
+	for _, p := range newProxies {
+		if a, ok := xwallAdapter(p); ok {
+			kept[a] = struct{}{}
+		}
+	}
+	collectProviderXwallAdapters(newProviders, kept)
+
+	seen := make(map[C.ProxyAdapter]struct{})
+	var toClose []C.ProxyAdapter
+	consider := func(p C.Proxy) {
+		a, ok := xwallAdapter(p)
+		if !ok {
+			return
+		}
+		if _, stillUsed := kept[a]; stillUsed {
+			return
+		}
+		if _, dup := seen[a]; dup {
+			return
+		}
+		seen[a] = struct{}{}
+		toClose = append(toClose, a)
+	}
+	for _, p := range oldProxies {
+		consider(p)
+	}
+	for _, pv := range oldProviders {
+		if pv == nil {
+			continue
+		}
+		for _, p := range pv.Proxies() {
+			consider(p)
+		}
+	}
+	if len(toClose) == 0 {
+		return
+	}
+	for _, a := range toClose {
+		go func(ad C.ProxyAdapter) {
+			_ = ad.Close()
+		}(a)
+	}
 }
 
 func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {
