@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -297,4 +298,245 @@ func TestUpdateProxiesXDropStormClosesReplacedOutbounds(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
+}
+
+type mockXwallAdapter struct {
+	C.ProxyAdapter
+	onClose func() error
+}
+
+func (m *mockXwallAdapter) Close() error {
+	if m.onClose != nil {
+		return m.onClose()
+	}
+	return nil
+}
+
+func TestShutdownClosesActiveXwallProxiesAndProviders(t *testing.T) {
+	prevProxies := tunnel.Proxies()
+	prevProviders := tunnel.Providers()
+	defer tunnel.UpdateProxies(prevProxies, prevProviders)
+
+	directH2 := newTestXwallProxy(t, "shutdown-h2")
+	directXDrop := newTestXDropProxy(t, "shutdown-xdrop")
+	provXDrop := newTestXDropProxy(t, "shutdown-prov-xdrop")
+	defer func() {
+		_ = directH2.Close()
+		_ = directXDrop.Close()
+		_ = provXDrop.Close()
+	}()
+
+	hc := provider.NewHealthCheck([]C.Proxy{provXDrop}, "", 0, 0, false, nil)
+	prov, err := provider.NewCompatibleProvider("shutdown-sub", []C.Proxy{provXDrop}, hc)
+	if err != nil {
+		t.Fatalf("NewCompatibleProvider: %v", err)
+	}
+	defer func() { _ = prov.Close() }()
+
+	tunnel.UpdateProxies(map[string]C.Proxy{
+		"shutdown-h2":    directH2,
+		"shutdown-xdrop": directXDrop,
+	}, map[string]P.ProxyProvider{
+		"shutdown-sub": prov,
+	})
+
+	Shutdown()
+
+	// Shutdown() waits (bounded) for all active Xwall adapters to close,
+	// so every active proxy and provider proxy must already be closed.
+	meta := &C.Metadata{Host: "example.com", DstPort: 443}
+	for _, tc := range []struct {
+		name string
+		p    C.Proxy
+	}{
+		{name: "direct-h2", p: directH2},
+		{name: "direct-xdrop", p: directXDrop},
+		{name: "provider-xdrop", p: provXDrop},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		_, dialErr := tc.p.DialContext(ctx, meta)
+		cancel()
+		if !errors.Is(dialErr, xwallclient.ErrClientClosed) {
+			t.Fatalf("expected %s to be closed by Shutdown(), got err=%v", tc.name, dialErr)
+		}
+	}
+}
+
+func TestCloseXwallAdaptersWithTimeoutBoundsSlowClose(t *testing.T) {
+	release := make(chan struct{})
+	closed := make(chan struct{})
+	defer func() {
+		close(release)
+		<-closed
+	}()
+
+	slow := &mockXwallAdapter{
+		onClose: func() error {
+			defer close(closed)
+			<-release
+			return nil
+		},
+	}
+
+	start := time.Now()
+	closeXwallAdaptersWithTimeout([]C.ProxyAdapter{slow}, 80*time.Millisecond)
+	elapsed := time.Since(start)
+	if elapsed < 60*time.Millisecond || elapsed > 500*time.Millisecond {
+		t.Fatalf("closeXwallAdaptersWithTimeout elapsed=%v, want bounded around 80ms", elapsed)
+	}
+}
+
+func TestXwallAsyncCloserBoundsConcurrency(t *testing.T) {
+	const maxWorkers = 4
+	const total = 20
+
+	closer := newXwallAsyncCloser(maxWorkers)
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	var closedCount atomic.Int32
+
+	adapters := make([]C.ProxyAdapter, total)
+	for i := 0; i < total; i++ {
+		adapters[i] = &mockXwallAdapter{
+			onClose: func() error {
+				cur := active.Add(1)
+				for {
+					prev := maxActive.Load()
+					if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(15 * time.Millisecond)
+				active.Add(-1)
+				closedCount.Add(1)
+				return nil
+			},
+		}
+	}
+
+	closer.enqueue(adapters)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	closer.wait(ctx)
+
+	if got := closedCount.Load(); got != total {
+		t.Fatalf("closedCount = %d, want %d", got, total)
+	}
+	if got := maxActive.Load(); got > maxWorkers {
+		t.Fatalf("max concurrent Close() calls = %d, want <= %d", got, maxWorkers)
+	}
+}
+
+type mockDrainableXwallAdapter struct {
+	mockXwallAdapter
+	onDrain func(context.Context) error
+}
+
+func (m *mockDrainableXwallAdapter) DrainAndClose(ctx context.Context) error {
+	if m.onDrain != nil {
+		return m.onDrain(ctx)
+	}
+	return m.Close()
+}
+
+func TestXwallAsyncCloserGracefulDrainAndShutdown(t *testing.T) {
+	t.Run("idle_adapter_closes_immediately", func(t *testing.T) {
+		closer := newXwallAsyncCloser(2)
+		closer.drainGrace = 3 * time.Second
+
+		closed := make(chan struct{})
+		ad := &mockDrainableXwallAdapter{
+			onDrain: func(ctx context.Context) error {
+				close(closed)
+				return nil
+			},
+		}
+
+		start := time.Now()
+		closer.enqueue([]C.ProxyAdapter{ad})
+		select {
+		case <-closed:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("idle adapter did not close immediately")
+		}
+		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+			t.Fatalf("idle adapter close took %v, want immediate", elapsed)
+		}
+	})
+
+	t.Run("active_stream_survives_reload_until_finished", func(t *testing.T) {
+		closer := newXwallAsyncCloser(2)
+		closer.drainGrace = 2 * time.Second
+
+		drainStarted := make(chan struct{})
+		streamDone := make(chan struct{})
+		closed := make(chan struct{})
+		var closedByCtx atomic.Bool
+
+		ad := &mockDrainableXwallAdapter{
+			onDrain: func(ctx context.Context) error {
+				close(drainStarted)
+				select {
+				case <-streamDone:
+				case <-ctx.Done():
+					closedByCtx.Store(true)
+				}
+				close(closed)
+				return nil
+			},
+		}
+
+		closer.enqueue([]C.ProxyAdapter{ad})
+		<-drainStarted
+
+		// Adapter must stay open while the in-flight stream is still active.
+		select {
+		case <-closed:
+			t.Fatal("adapter closed prematurely while stream was active")
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		// Finishing the active stream allows immediate close.
+		close(streamDone)
+		select {
+		case <-closed:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("adapter did not close after active stream completed")
+		}
+		if closedByCtx.Load() {
+			t.Fatal("adapter closed due to grace timeout instead of stream completion")
+		}
+	})
+
+	t.Run("shutdown_wait_cancels_drain_grace_immediately", func(t *testing.T) {
+		closer := newXwallAsyncCloser(2)
+		closer.drainGrace = 5 * time.Second
+
+		drainStarted := make(chan struct{})
+		var cancelled atomic.Bool
+
+		ad := &mockDrainableXwallAdapter{
+			onDrain: func(ctx context.Context) error {
+				close(drainStarted)
+				<-ctx.Done()
+				cancelled.Store(true)
+				return nil
+			},
+		}
+
+		closer.enqueue([]C.ProxyAdapter{ad})
+		<-drainStarted
+
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
+		closer.wait(ctx)
+		if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+			t.Fatalf("wait() took %v, expected immediate drain cancellation", elapsed)
+		}
+		if !cancelled.Load() {
+			t.Fatal("expected DrainAndClose context to be cancelled on wait()")
+		}
+	})
 }

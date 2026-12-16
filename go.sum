@@ -225,8 +225,8 @@ github.com/prashantv/gostub v1.1.0 h1:BTyx3RfQjRHnUWaGF9oQos79AlQ5k8WNktv7VGvVH4
 github.com/prashantv/gostub v1.1.0/go.mod h1:A5zLQHz7ieHGG7is6LLXLz7I8+3LZzsrV0P1IAHhP5U=
 github.com/rasky/go-lzo v0.0.0-20200203143853-96a758eda86e h1:dCWirM5F3wMY+cmRda/B1BiPsFtmzXqV9b0hLWtVBMs=
 github.com/rasky/go-lzo v0.0.0-20200203143853-96a758eda86e/go.mod h1:9leZcVcItj6m9/CfHY5Em/iBrCz7js8LcRQGTKEEv2M=
-github.com/redwall-core/xwall/v2 v2.0.0 h1:XlU1ouoTUmbooBo6t7R56j13eDOtz7FeaX8LYl9FBaY=
-github.com/redwall-core/xwall/v2 v2.0.0/go.mod h1:4wpQSCd/tDQNnuz4bxbtgSKM5SHVJuTeX1DsaIC+aCE=
+github.com/redwall-core/xwall/v2 v2.0.1 h1:ZR0tHBKIcXNqtB2F8oudilKDUqzh+bVF2IApW+RCZmA=
+github.com/redwall-core/xwall/v2 v2.0.1/go.mod h1:4wpQSCd/tDQNnuz4bxbtgSKM5SHVJuTeX1DsaIC+aCE=
 github.com/refraction-networking/utls v1.8.3-0.20261118233537-360383f893fb h1:FfH8tDbb7N6HlFlNhXMDHQy9wS5G9XGUZNEUeuPZjTo=
 github.com/refraction-networking/utls v1.8.3-0.20261118233537-360383f893fb/go.mod h1:rc/ctWeKlh9LSk5k90KlSPcwF7P6D31mn/9GI2NAfBI=
 github.com/rogpeppe/go-internal v1.12.0 h1:exVL4IDcn6na9z1rAb56Vxr+CgyK3nn3O+epU5NdKM8=

@@ -33,9 +33,22 @@ import (
 )
 
 const (
-	queueCapacity  = 64  // chan capacity tcpQueue and udpQueue
-	senderCapacity = 128 // chan capacity of PacketSender
+	queueCapacity    = 64  // chan capacity tcpQueue and udpQueue
+	senderCapacity   = 128 // chan capacity of PacketSender
+	xdropDialTimeout = 45 * time.Second
 )
+
+func dialTimeoutForProxy(proxy C.Proxy, metadata *C.Metadata, defaultTimeout time.Duration) time.Duration {
+	for i, a := 0, proxy; i < 16 && a != nil; i, a = i+1, a.Unwrap(metadata, false) {
+		if a.Type() == C.Xwall && strings.HasPrefix(a.Addr(), "xdrop:") {
+			if xdropDialTimeout > defaultTimeout {
+				return xdropDialTimeout
+			}
+			return defaultTimeout
+		}
+	}
+	return defaultTimeout
+}
 
 var (
 	status        = atomic.NewInt32Enum(Suspend)
@@ -476,7 +489,7 @@ func handleUDPConn(packet C.PacketAdapter) {
 			}
 
 			dialMetadata := metadata.Pure()
-			ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), dialTimeoutForProxy(proxy, dialMetadata, C.DefaultUDPTimeout))
 			defer cancel()
 			rawPc, err := retry(ctx, func(ctx context.Context) (C.PacketConn, error) {
 				return proxy.ListenPacketContext(ctx, dialMetadata)
@@ -583,7 +596,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 	var peekBytes []byte
 	var peekLen int
 
-	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), dialTimeoutForProxy(proxy, dialMetadata, C.DefaultTCPTimeout))
 	defer cancel()
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
@@ -732,6 +745,10 @@ func getRules(metadata *C.Metadata) []C.Rule {
 	}
 }
 
+type permanentError interface {
+	Permanent() bool
+}
+
 func shouldStopRetry(err error) bool {
 	if errors.Is(err, resolver.ErrIPNotFound) {
 		return true
@@ -744,6 +761,18 @@ func shouldStopRetry(err error) bool {
 	}
 	if errors.Is(err, loopback.ErrReject) {
 		return true
+	}
+	var perm permanentError
+	if errors.As(err, &perm) && perm.Permanent() {
+		return true
+	}
+	if err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "xwall carrier: permanent transport error") ||
+			strings.Contains(msg, "xwall carrier: authentication rejected") ||
+			strings.Contains(msg, "xwall h2: server rejected link with HTTP 404") {
+			return true
+		}
 	}
 	return false
 }

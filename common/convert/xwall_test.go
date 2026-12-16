@@ -2,10 +2,13 @@ package convert_test
 
 import (
 	"encoding/base64"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/metacubex/mihomo/adapter"
 	. "github.com/metacubex/mihomo/common/convert"
+	"github.com/metacubex/mihomo/log"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -280,4 +283,59 @@ func TestConvertsV2RayXwallInvalidNoPanic(t *testing.T) {
 	// yield the usual format error
 	_, err := ConvertsV2Ray([]byte(invalidLines[0] + "\n" + invalidLines[1]))
 	assert.Error(t, err)
+}
+
+func TestConvertsV2RayXwallFragmentValidationAndRedactedWarnings(t *testing.T) {
+	sub := log.Subscribe()
+	defer log.UnSubscribe(sub)
+
+	host := "secret-edge.example.com"
+	lines := []string{
+		"xwall://" + xwallTestPSK + "@" + host + ":443?pbk=" + xwallTestPBK + "&path=%2Ftun&mode=stream#sub-stream",
+		"xwall://" + xwallTestPSK + "@" + host + ":443?pbk=" + xwallTestPBK + "&path=%2Ftun&split_path=%2Fup&mode=split#sub-split",
+		"xwall://" + xwallTestPSK + "@" + host + ":443?pbk=" + xwallTestPBK + "&path=%2Ftun&split_path=%2Fup&mode=packet-up#Сервер%20Москва%20🚀",
+		// 7 hostile lines:
+		"xwall://" + xwallTestPSK + "@" + host + ":443?pbk=" + xwallTestPBK + "&path=%2Ftun#bad%0d%0ainjected",
+		"xwall://" + xwallTestPSK + "@" + host + ":443?pbk=" + xwallTestPBK + "&path=%2Ftun#bad%00nul",
+		"xwall://" + xwallTestPSK + "@" + host + ":443?pbk=" + xwallTestPBK + "&path=%2Ftun#bad%1b%5b31m",
+		"xwall://" + xwallTestPSK + "@" + host + ":443?pbk=" + xwallTestPBK + "&path=%2Ftun#bad%c2%85ctrl",
+		"xwall://" + xwallTestPSK + "@" + host + ":443?pbk=" + xwallTestPBK + "&path=%2Ftun#" + strings.Repeat("a", 129),
+		"xwall://shortpsk@" + host + ":443?pbk=" + xwallTestPBK + "&path=%2Ftun#bad-psk",
+		"xwall://" + xwallTestPSK + "@" + host + ":443?pbk=" + xwallTestPBK + "&path=%2Ftun&split_path=%2Fup&mode=stream#bad-split-stream",
+	}
+
+	proxies, err := ConvertsV2Ray([]byte(strings.Join(lines, "\n")))
+	require.NoError(t, err)
+	require.Len(t, proxies, 3)
+	assert.Equal(t, "sub-stream", proxies[0]["name"])
+	assert.Equal(t, "sub-split", proxies[1]["name"])
+	assert.Equal(t, "Сервер Москва 🚀", proxies[2]["name"])
+
+	var warnPayload string
+	deadline := time.After(2 * time.Second)
+	for warnPayload == "" {
+		select {
+		case ev := <-sub:
+			if ev.LogLevel == log.WARNING && strings.Contains(ev.Payload, "xwall subscription: rejected") {
+				warnPayload = ev.Payload
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for redacted xwall subscription warning")
+		}
+	}
+
+	assert.Contains(t, warnPayload, "rejected 7/10 entries")
+	assert.Contains(t, warnPayload, "line 4: control character in fragment")
+	assert.Contains(t, warnPayload, "line 5: control character in fragment")
+	assert.Contains(t, warnPayload, "line 6: control character in fragment")
+	assert.Contains(t, warnPayload, "line 7: control character in fragment")
+	assert.Contains(t, warnPayload, "line 8: fragment exceeds 128 characters")
+	assert.Contains(t, warnPayload, "line 9: invalid PSK")
+	assert.Contains(t, warnPayload, "line 10: split_path not allowed for stream")
+
+	// Strictly redacted: must NEVER leak URI, PSK, PBK, or host.
+	assert.NotContains(t, warnPayload, xwallTestPSK)
+	assert.NotContains(t, warnPayload, xwallTestPBK)
+	assert.NotContains(t, warnPayload, host)
+	assert.NotContains(t, warnPayload, "xwall://")
 }

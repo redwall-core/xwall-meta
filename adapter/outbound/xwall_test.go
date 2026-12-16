@@ -8,6 +8,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/redwall-core/xwall/v2/pkg/xwallclient"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -586,4 +587,24 @@ func TestParseProxyXwallXDrop(t *testing.T) {
 			assert.Nil(t, p)
 		}
 	})
+}
+
+func TestXwallDrainAndCloseIdleImmediate(t *testing.T) {
+	proxy, err := adapter.ParseProxy(xwallBaseMapping())
+	require.NoError(t, err)
+	require.NotNil(t, proxy)
+
+	drainer, ok := proxy.Adapter().(interface{ DrainAndClose(context.Context) error })
+	require.True(t, ok, "autoCloseProxyAdapter wrapping Xwall must expose DrainAndClose")
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	require.NoError(t, drainer.DrainAndClose(ctx))
+	assert.Less(t, time.Since(start), 200*time.Millisecond, "idle DrainAndClose must complete immediately")
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer dialCancel()
+	_, dialErr := proxy.DialContext(dialCtx, &C.Metadata{Host: "example.com", DstPort: 443})
+	assert.ErrorIs(t, dialErr, xwallclient.ErrClientClosed)
 }

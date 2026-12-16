@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/metacubex/mihomo/log"
 )
@@ -24,8 +26,11 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 	proxies := make([]map[string]any, 0, len(rawLines))
 	names := make(map[string]int, 200)
+	var xwallTotal int
+	var xwallRejected []string
 
-	for _, raw := range rawLines {
+	for lineIdx, raw := range rawLines {
+		lineNum := lineIdx + 1
 		line := strings.TrimRight(string(raw), " \r")
 		if line == "" {
 			continue
@@ -726,86 +731,107 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 		case "xwall":
 			// xwall://<psk>@<host>:<port>?pbk=<pub>&path=<path>[&split_path=<path>][&sni=name][&mode=stream|split|packet-up][&fp=chrome|firefox|safari|randomized][&pool=2][&idle=120s][&h2_streams=1][&dl=host:port][&dl_sni=name][&pcs=sha256hex][&dl_pcs=sha256hex][&cipher=aes-256-gcm]#<NodeName>
+			xwallTotal++
+			rejectXwall := func(reason string) {
+				xwallRejected = append(xwallRejected, fmt.Sprintf("line %d: %s", lineNum, reason))
+			}
+
 			link, err := url.Parse(line)
 			if err != nil {
+				rejectXwall("malformed URI")
 				continue
 			}
 			if link.User == nil || link.User.Username() == "" {
+				rejectXwall("missing PSK")
 				continue
 			}
 			if _, hasPass := link.User.Password(); hasPass {
+				rejectXwall("unexpected password in userinfo")
 				continue
 			}
 			if link.Path != "" && link.Path != "/" {
+				rejectXwall("unexpected URI path")
+				continue
+			}
+			if reason := validateXwallURIFragment(link.Fragment); reason != "" {
+				rejectXwall(reason)
 				continue
 			}
 			if link.Host == "" {
+				rejectXwall("missing host:port")
 				continue
 			}
 			server, portStr, err := net.SplitHostPort(link.Host)
 			if err != nil || server == "" {
+				rejectXwall("invalid host:port")
 				continue
 			}
 			portNum, err := strconv.Atoi(portStr)
 			if err != nil || portNum < 1 || portNum > 65535 {
+				rejectXwall("invalid port")
 				continue
 			}
 			query, qerr := url.ParseQuery(link.RawQuery)
 			if qerr != nil {
+				rejectXwall("invalid query string")
 				continue
 			}
-			validQuery := true
+			queryRejectReason := ""
 			for k, vals := range query {
 				switch k {
 				case "pbk", "sni", "path", "split_path", "mode", "fp", "pool", "idle", "h2_streams", "dl", "cipher", "pcs", "dl_sni", "dl_pcs":
 				default:
-					validQuery = false
+					queryRejectReason = "unknown query parameter"
 				}
-				if len(vals) > 1 {
-					validQuery = false
+				if queryRejectReason == "" && len(vals) > 1 {
+					queryRejectReason = "duplicate query parameter"
 				}
-				if !validQuery {
+				if queryRejectReason != "" {
 					break
 				}
 			}
-			if !validQuery {
+			if queryRejectReason != "" {
+				rejectXwall(queryRejectReason)
 				continue
 			}
 			pbk := query.Get("pbk")
 			if pbk == "" {
+				rejectXwall("missing pbk")
 				continue
 			}
 			psk := link.User.Username()
 			pskBytes, pskOK := decodeBase64urlKey(psk, 32)
+			if !pskOK || !validXwallPSKEntropy(pskBytes) {
+				rejectXwall("invalid PSK")
+				continue
+			}
 			pbkBytes, pbkOK := decodeBase64urlKey(pbk, 32)
-			if !pskOK || !pbkOK || !validXwallPSKEntropy(pskBytes) || !validXwallContributoryPublicKey(pbkBytes) {
+			if !pbkOK || !validXwallContributoryPublicKey(pbkBytes) {
+				rejectXwall("invalid public key")
 				continue
 			}
 			path := query.Get("path")
 			if !validXwallHTTPPath(path) {
+				rejectXwall("invalid path")
 				continue
 			}
 			sni := query.Get("sni")
 			if sni != "" && !validXwallSNI(sni) {
+				rejectXwall("invalid sni")
 				continue
 			}
 			if sni == "" {
 				if _, err := netip.ParseAddr(server); err == nil {
+					rejectXwall("sni required for IP server")
 					continue
 				}
 				if !validXwallSNI(strings.ToLower(strings.TrimSuffix(server, "."))) {
+					rejectXwall("invalid server hostname")
 					continue
 				}
 			}
 
-			remarks := link.Fragment
-			if remarks == "" {
-				remarks = fmt.Sprintf("%s:%s", server, portStr)
-			}
-			name := uniqueName(names, remarks)
-
 			xwall := make(map[string]any, 16)
-			xwall["name"] = name
 			xwall["type"] = "xwall"
 			xwall["server"] = server
 			xwall["port"] = portStr
@@ -817,6 +843,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 			if poolStr := query.Get("pool"); poolStr != "" {
 				pool, err := strconv.Atoi(poolStr)
 				if err != nil || pool < 1 || pool > 16 {
+					rejectXwall("invalid pool")
 					continue
 				}
 				xwall["pool-size"] = pool
@@ -824,6 +851,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 			mode := query.Get("mode")
 			if mode != "" && mode != "stream" && mode != "split" && mode != "packet-up" {
+				rejectXwall("invalid mode")
 				continue
 			}
 			if mode != "" {
@@ -831,7 +859,12 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 			}
 			isSplitFamily := mode == "split" || mode == "packet-up"
 			if splitPath := query.Get("split_path"); splitPath != "" {
-				if !isSplitFamily || !validXwallHTTPPath(splitPath) {
+				if !isSplitFamily {
+					rejectXwall("split_path not allowed for stream")
+					continue
+				}
+				if !validXwallHTTPPath(splitPath) {
+					rejectXwall("invalid split_path")
 					continue
 				}
 				xwall["split-path"] = splitPath
@@ -842,12 +875,14 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				case "chrome", "firefox", "safari", "randomized":
 					xwall["client-fingerprint"] = fp
 				default:
+					rejectXwall("invalid fingerprint")
 					continue
 				}
 			}
 			if stStr := query.Get("h2_streams"); stStr != "" {
 				streams, serr := strconv.Atoi(stStr)
 				if serr != nil || streams < 1 || streams > 4 {
+					rejectXwall("invalid h2_streams")
 					continue
 				}
 				xwall["h2-streams"] = streams
@@ -858,37 +893,47 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				case "chacha20-poly1305", "aes-256-gcm", "aes-128-gcm":
 					xwall["cipher"] = cipher
 				default:
+					rejectXwall("invalid cipher")
 					continue
 				}
 			}
 			if idle := query.Get("idle"); idle != "" {
 				d, ierr := time.ParseDuration(idle)
 				if ierr != nil || d < 0 {
+					rejectXwall("invalid idle duration")
 					continue
 				}
 				xwall["idle-pool-timeout"] = idle
 			}
 			dl := query.Get("dl")
 			if dl != "" {
-				if !isSplitFamily || !validXwallHostPort(dl) {
+				if !isSplitFamily {
+					rejectXwall("dl not allowed for stream")
+					continue
+				}
+				if !validXwallHostPort(dl) {
+					rejectXwall("invalid dl host:port")
 					continue
 				}
 				xwall["downlink-addr"] = dl
 			}
 			if pcs := query.Get("pcs"); pcs != "" {
 				if !validXwallCertSHA256(pcs) {
+					rejectXwall("invalid pcs")
 					continue
 				}
 				xwall["tls-cert-sha256"] = pcs
 			}
 			if dlSNI := query.Get("dl_sni"); dlSNI != "" {
 				if dl == "" || !validXwallSNI(dlSNI) {
+					rejectXwall("invalid dl_sni")
 					continue
 				}
 				xwall["downlink-sni"] = dlSNI
 			}
 			if dlPCS := query.Get("dl_pcs"); dlPCS != "" {
 				if dl == "" || !validXwallCertSHA256(dlPCS) {
+					rejectXwall("invalid dl_pcs")
 					continue
 				}
 				xwall["downlink-tls-cert-sha256"] = dlPCS
@@ -897,8 +942,25 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				xwall["sni"] = sni
 			}
 
+			remarks := link.Fragment
+			if remarks == "" {
+				remarks = fmt.Sprintf("%s:%s", server, portStr)
+			}
+			xwall["name"] = uniqueName(names, remarks)
+
 			proxies = append(proxies, xwall)
 		}
+	}
+
+	if len(xwallRejected) > 0 {
+		const maxWarnDetails = 10
+		details := xwallRejected
+		suffix := ""
+		if len(details) > maxWarnDetails {
+			details = details[:maxWarnDetails]
+			suffix = fmt.Sprintf(" (+%d more)", len(xwallRejected)-maxWarnDetails)
+		}
+		log.Warnln("xwall subscription: rejected %d/%d entries (%s%s)", len(xwallRejected), xwallTotal, strings.Join(details, "; "), suffix)
 	}
 
 	if len(proxies) == 0 {
@@ -906,6 +968,23 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 	}
 
 	return proxies, nil
+}
+
+const maxXwallFragmentRunes = 128
+
+func validateXwallURIFragment(frag string) string {
+	if frag == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(frag) > maxXwallFragmentRunes {
+		return "fragment exceeds 128 characters"
+	}
+	for _, r := range frag {
+		if unicode.IsControl(r) {
+			return "control character in fragment"
+		}
+	}
+	return ""
 }
 
 func uniqueName(names map[string]int, name string) string {

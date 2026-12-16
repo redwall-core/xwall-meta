@@ -59,7 +59,7 @@ require (
 	github.com/openacid/low v0.1.21
 	github.com/oschwald/maxminddb-golang v1.12.0
 	github.com/rasky/go-lzo v0.0.0-20200203143853-96a758eda86e
-	github.com/redwall-core/xwall/v2 v2.0.0
+	github.com/redwall-core/xwall/v2 v2.0.1
 	github.com/samber/lo v1.53.0
 	github.com/sirupsen/logrus v1.9.4
 	github.com/stretchr/testify v1.12.1

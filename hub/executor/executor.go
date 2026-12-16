@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/netip"
@@ -339,6 +340,157 @@ func collectProviderXwallAdapters(providers map[string]P.ProxyProvider, dst map[
 	}
 }
 
+const (
+	xwallShutdownCloseTimeout = 8 * time.Second
+	xwallReloadDrainGrace     = 3 * time.Second
+	xwallAsyncCloseMaxWorkers = 8
+)
+
+type xwallDrainer interface {
+	DrainAndClose(context.Context) error
+}
+
+type xwallAsyncCloser struct {
+	mu          sync.Mutex
+	queue       []C.ProxyAdapter
+	queued      map[C.ProxyAdapter]struct{}
+	workers     int
+	maxWork     int
+	drainGrace  time.Duration
+	drainCtx    context.Context
+	cancelDrain context.CancelFunc
+	idle        chan struct{}
+}
+
+func newXwallAsyncCloser(maxWorkers int) *xwallAsyncCloser {
+	if maxWorkers < 1 {
+		maxWorkers = 1
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &xwallAsyncCloser{
+		queued:      make(map[C.ProxyAdapter]struct{}),
+		maxWork:     maxWorkers,
+		drainGrace:  xwallReloadDrainGrace,
+		drainCtx:    ctx,
+		cancelDrain: cancel,
+	}
+}
+
+func (c *xwallAsyncCloser) enqueue(adapters []C.ProxyAdapter) {
+	if len(adapters) == 0 {
+		return
+	}
+	c.mu.Lock()
+	for _, a := range adapters {
+		if a == nil {
+			continue
+		}
+		if _, exists := c.queued[a]; exists {
+			continue
+		}
+		c.queued[a] = struct{}{}
+		c.queue = append(c.queue, a)
+	}
+	for c.workers < c.maxWork && c.workers < len(c.queue) {
+		if c.workers == 0 {
+			c.idle = make(chan struct{})
+		}
+		c.workers++
+		go c.worker()
+	}
+	c.mu.Unlock()
+}
+
+func (c *xwallAsyncCloser) worker() {
+	for {
+		c.mu.Lock()
+		if len(c.queue) == 0 {
+			c.workers--
+			if c.workers == 0 && c.idle != nil {
+				close(c.idle)
+				c.idle = nil
+			}
+			c.mu.Unlock()
+			return
+		}
+		ad := c.queue[0]
+		c.queue[0] = nil
+		c.queue = c.queue[1:]
+		if len(c.queue) == 0 {
+			c.queue = nil
+		}
+		parentCtx := c.drainCtx
+		grace := c.drainGrace
+		c.mu.Unlock()
+
+		if drainer, ok := ad.(xwallDrainer); ok && grace > 0 {
+			ctx, cancel := context.WithTimeout(parentCtx, grace)
+			_ = drainer.DrainAndClose(ctx)
+			cancel()
+		} else {
+			_ = ad.Close()
+		}
+
+		c.mu.Lock()
+		delete(c.queued, ad)
+		c.mu.Unlock()
+	}
+}
+
+func (c *xwallAsyncCloser) wait(ctx context.Context) {
+	c.mu.Lock()
+	cancel := c.cancelDrain
+	// Reset drainCtx for any future post-wait use (e.g. in tests).
+	c.drainCtx, c.cancelDrain = context.WithCancel(context.Background())
+	idle := c.idle
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if idle == nil {
+		return
+	}
+	select {
+	case <-idle:
+	case <-ctx.Done():
+	}
+}
+
+var replacedXwallCloser = newXwallAsyncCloser(xwallAsyncCloseMaxWorkers)
+
+func collectXwallAdapters(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider, exclude map[C.ProxyAdapter]struct{}) []C.ProxyAdapter {
+	seen := make(map[C.ProxyAdapter]struct{})
+	var out []C.ProxyAdapter
+	consider := func(p C.Proxy) {
+		a, ok := xwallAdapter(p)
+		if !ok {
+			return
+		}
+		if exclude != nil {
+			if _, skip := exclude[a]; skip {
+				return
+			}
+		}
+		if _, dup := seen[a]; dup {
+			return
+		}
+		seen[a] = struct{}{}
+		out = append(out, a)
+	}
+	for _, p := range proxies {
+		consider(p)
+	}
+	for _, pv := range providers {
+		if pv == nil {
+			continue
+		}
+		for _, p := range pv.Proxies() {
+			consider(p)
+		}
+	}
+	return out
+}
+
 func closeReplacedXwallProxies(oldProxies map[string]C.Proxy, oldProviders map[string]P.ProxyProvider, newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) {
 	if len(oldProxies) == 0 && len(oldProviders) == 0 {
 		return
@@ -351,41 +503,41 @@ func closeReplacedXwallProxies(oldProxies map[string]C.Proxy, oldProviders map[s
 	}
 	collectProviderXwallAdapters(newProviders, kept)
 
-	seen := make(map[C.ProxyAdapter]struct{})
-	var toClose []C.ProxyAdapter
-	consider := func(p C.Proxy) {
-		a, ok := xwallAdapter(p)
-		if !ok {
-			return
-		}
-		if _, stillUsed := kept[a]; stillUsed {
-			return
-		}
-		if _, dup := seen[a]; dup {
-			return
-		}
-		seen[a] = struct{}{}
-		toClose = append(toClose, a)
-	}
-	for _, p := range oldProxies {
-		consider(p)
-	}
-	for _, pv := range oldProviders {
-		if pv == nil {
-			continue
-		}
-		for _, p := range pv.Proxies() {
-			consider(p)
-		}
-	}
+	toClose := collectXwallAdapters(oldProxies, oldProviders, kept)
 	if len(toClose) == 0 {
 		return
 	}
-	for _, a := range toClose {
-		go func(ad C.ProxyAdapter) {
-			_ = ad.Close()
-		}(a)
+	replacedXwallCloser.enqueue(toClose)
+}
+
+func closeXwallAdaptersWithTimeout(adapters []C.ProxyAdapter, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	if len(adapters) > 0 {
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, a := range adapters {
+			wg.Add(1)
+			go func(ad C.ProxyAdapter) {
+				defer wg.Done()
+				_ = ad.Close()
+			}(a)
+		}
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-ctx.Done():
+			log.Warnln("Timed out closing %d Xwall adapter(s) after %s", len(adapters), timeout)
+			return
+		}
 	}
+
+	replacedXwallCloser.wait(ctx)
 }
 
 func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {
@@ -608,6 +760,7 @@ func updateIPTables(cfg *config.Config) {
 
 func Shutdown() {
 	listener.Cleanup()
+	closeXwallAdaptersWithTimeout(collectXwallAdapters(tunnel.Proxies(), tunnel.Providers(), nil), xwallShutdownCloseTimeout)
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()
 

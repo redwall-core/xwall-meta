@@ -407,6 +407,20 @@ func (p *autoCloseProxyAdapter) Close() error {
 	return p.closeErr
 }
 
+// DrainAndClose forwards graceful drain to adapters that implement it,
+// falling back to Close otherwise.
+func (p *autoCloseProxyAdapter) DrainAndClose(ctx context.Context) error {
+	if drainer, ok := p.ProxyAdapter.(interface{ DrainAndClose(context.Context) error }); ok {
+		p.closeOnce.Do(func() {
+			log.Debugln("Draining outdated proxy [%s]", p.Name())
+			runtime.SetFinalizer(p, nil)
+			p.closeErr = drainer.DrainAndClose(ctx)
+		})
+		return p.closeErr
+	}
+	return p.Close()
+}
+
 func NewAutoCloseProxyAdapter(adapter ProxyAdapter) ProxyAdapter {
 	proxy := &autoCloseProxyAdapter{
 		ProxyAdapter: adapter,

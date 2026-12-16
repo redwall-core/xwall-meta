@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
@@ -20,6 +21,12 @@ type Xwall struct {
 	*Base
 	option *XwallOption
 	client *xwallclient.Client
+
+	drainMu  sync.Mutex
+	draining bool
+	closed   bool
+	active   int
+	drained  chan struct{}
 }
 
 type XwallXDropOption struct {
@@ -95,18 +102,23 @@ type XwallOption struct {
 
 // DialContext implements C.ProxyAdapter
 func (x *Xwall) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+	if !x.acquireActive() {
+		return nil, xwallclient.ErrClientClosed
+	}
 	host := metadata.Host
 	if host == "" {
 		if !metadata.DstIP.IsValid() {
+			x.releaseActive()
 			return nil, errors.New("xwall: destination address is empty")
 		}
 		host = metadata.DstIP.String()
 	}
 	c, err := x.client.DialTCP(ctx, host, metadata.DstPort)
 	if err != nil {
+		x.releaseActive()
 		return nil, err
 	}
-	return NewConn(c, x), nil
+	return NewConn(&xwallTrackedConn{Conn: c, release: x.releaseActive}, x), nil
 }
 
 // ListenPacketContext implements C.ProxyAdapter
@@ -114,11 +126,15 @@ func (x *Xwall) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	if !x.udp {
 		return nil, errors.New("UDP is not supported")
 	}
+	if !x.acquireActive() {
+		return nil, xwallclient.ErrClientClosed
+	}
 	pc, err := x.client.OpenUDP(ctx)
 	if err != nil {
+		x.releaseActive()
 		return nil, err
 	}
-	return NewPacketConn(N.NewThreadSafePacketConn(&xwallPacketConn{UDPConn: pc}), x), nil
+	return NewPacketConn(N.NewThreadSafePacketConn(&xwallPacketConn{UDPConn: pc, release: x.releaseActive}), x), nil
 }
 
 // ProxyInfo implements C.ProxyAdapter
@@ -130,7 +146,66 @@ func (x *Xwall) ProxyInfo() C.ProxyInfo {
 
 // Close implements C.ProxyAdapter
 func (x *Xwall) Close() error {
+	x.drainMu.Lock()
+	x.draining = true
+	x.closed = true
+	if x.drained != nil {
+		close(x.drained)
+		x.drained = nil
+	}
+	x.drainMu.Unlock()
 	return x.client.Close()
+}
+
+// DrainAndClose stops accepting new dials on x, waits for any in-flight TCP/UDP
+// connections to finish until ctx expires, and then closes the underlying
+// xwall client. When there are zero active connections it closes immediately.
+func (x *Xwall) DrainAndClose(ctx context.Context) error {
+	x.drainMu.Lock()
+	x.draining = true
+	if x.closed || x.active == 0 {
+		x.closed = true
+		if x.drained != nil {
+			close(x.drained)
+			x.drained = nil
+		}
+		x.drainMu.Unlock()
+		return x.client.Close()
+	}
+	if x.drained == nil {
+		x.drained = make(chan struct{})
+	}
+	waitCh := x.drained
+	x.drainMu.Unlock()
+
+	select {
+	case <-waitCh:
+	case <-ctx.Done():
+	}
+	return x.Close()
+}
+
+func (x *Xwall) acquireActive() bool {
+	x.drainMu.Lock()
+	if x.draining || x.closed {
+		x.drainMu.Unlock()
+		return false
+	}
+	x.active++
+	x.drainMu.Unlock()
+	return true
+}
+
+func (x *Xwall) releaseActive() {
+	x.drainMu.Lock()
+	if x.active > 0 {
+		x.active--
+		if x.active == 0 && x.drained != nil {
+			close(x.drained)
+			x.drained = nil
+		}
+	}
+	x.drainMu.Unlock()
 }
 
 func NewXwall(option XwallOption) (*Xwall, error) {
@@ -327,10 +402,40 @@ func NewXwall(option XwallOption) (*Xwall, error) {
 	return outbound, nil
 }
 
+// xwallTrackedConn decrements the parent Xwall adapter's active connection
+// counter once when the proxied TCP stream is closed.
+type xwallTrackedConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *xwallTrackedConn) Close() error {
+	err := c.Conn.Close()
+	if c.release != nil {
+		c.once.Do(c.release)
+	}
+	return err
+}
+
+func (c *xwallTrackedConn) Upstream() any {
+	return c.Conn
+}
+
 // xwallPacketConn adapts the xwall FullCone UDP flow to the address types used
 // inside the kernel, preserving domain destinations for remote resolution.
 type xwallPacketConn struct {
 	*xwallclient.UDPConn
+	once    sync.Once
+	release func()
+}
+
+func (c *xwallPacketConn) Close() error {
+	err := c.UDPConn.Close()
+	if c.release != nil {
+		c.once.Do(c.release)
+	}
+	return err
 }
 
 func (c *xwallPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {

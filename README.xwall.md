@@ -7,7 +7,7 @@
 ## English
 
 **xwall-meta** is an independent desktop client core fork integrating the
-[xwall v2.0.0](https://github.com/redwall-core/xwall) TCP-only transport
+[xwall v2.0.1](https://github.com/redwall-core/xwall) TCP-only transport
 protocol as a first-class outbound proxy type.
 
 It is distributed under the terms of the **GNU General Public License v3.0**
@@ -25,8 +25,13 @@ engineered for high-censorship networks (TSPU/DPI):
 - Four carrier modes: `stream` (full-duplex HTTP/2 POST), `split` (GET downlink
   + streaming POST uplink), `packet-up` (buffering-CDN/Cloudflare-compatible GET
   downlink + finite chunked POST uplinks), and `xdrop` (asynchronous cloud
-  object-storage carrier over S3 SigV4 or Google Drive API v3);
-- Warm-pool multiplexing with zero-drop stream migration across reset links;
+  object-storage carrier: S3 SigV4 with `0 LIST` data plane, or Google Drive
+  API v3 using `files.list` lookups as a higher-latency emergency whitelist
+  fallback);
+- Warm-pool multiplexing with zero-drop stream migration across reset links,
+  45-second cold-dial timeout budget for `xdrop` sessions, and graceful drain
+  (`3 s` grace window for in-flight streams, immediate close when idle) on hot
+  config reloads and clean shutdown;
 - Strict 3-lane priority QoS (control and realtime traffic preempt bulk transfers);
 - FullCone UDP-over-TCP relay for latency-sensitive applications.
 
@@ -138,7 +143,10 @@ proxies:
       # max-rate-mbps: 0
 ```
 
-Subscription links in the canonical `xwall://` format are supported:
+Subscription links in the canonical `xwall://` format are supported (with
+strict `#fragment` validation rejecting Unicode control characters and names
+over `128` runes, plus redacted per-line warning logs that report only line
+numbers and error classes without exposing URIs, hosts, or secrets):
 
 ```text
 xwall://<psk>@<host>:<port>?pbk=<pub>&path=<secret_path>[&split_path=<path>][&sni=name][&mode=stream|split|packet-up][&fp=chrome|firefox|safari|randomized][&pool=2][&idle=120s][&h2_streams=1][&dl=host:port][&dl_sni=name][&pcs=sha256hex][&dl_pcs=sha256hex][&cipher=aes-256-gcm]#<NodeName>
@@ -156,7 +164,7 @@ apply. See [LICENSE](LICENSE).
 
 **xwall-meta** — независимый форк десктопного прокси-ядра (`desktop client core`)
 со встроенной поддержкой транспортного протокола
-[xwall v2.0.0](https://github.com/redwall-core/xwall) — TCP-only транспорта для
+[xwall v2.0.1](https://github.com/redwall-core/xwall) — TCP-only транспорта для
 сетей с активной цензурой (ТСПУ/DPI).
 
 Распространяется по лицензии **GNU GPL v3.0** (см. [LICENSE](LICENSE)),
@@ -193,9 +201,11 @@ TUN-стек работает из коробки.
 > ручных группах `select`.
 
 См. английский раздел выше — формат YAML единый (поддерживаются `stream`,
-`split`, `packet-up`, `xdrop` `s3`/`gdrive` включая `max-rate-mbps` и
-`token-tls-cert-sha256`, `h2-streams: 1`, `pcs`/`dl_sni`/`dl_pcs` и подписки
-`xwall://`).
+`split`, `packet-up`, `xdrop` `s3` с `0 LIST` на data plane и `gdrive` как
+высоколатентный аварийный fallback на `files.list`, включая `max-rate-mbps` и
+`token-tls-cert-sha256`, 45-секундный cold-dial бюджет для `xdrop`, graceful
+drain на горячей перезагрузке и чистое завершение при shutdown, а также подписки
+`xwall://` со строгой валидацией `#fragment` и redacted-предупреждениями).
 
 ### Лицензия
 
