@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
+	"github.com/metacubex/mihomo/adapter/provider"
 	"github.com/metacubex/mihomo/component/auth"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/dialer"
@@ -342,7 +343,7 @@ func collectProviderXwallAdapters(providers map[string]P.ProxyProvider, dst map[
 
 const (
 	xwallShutdownCloseTimeout = 8 * time.Second
-	xwallReloadDrainGrace     = 3 * time.Second
+	xwallReloadDrainGrace     = 60 * time.Second
 	xwallAsyncCloseMaxWorkers = 8
 )
 
@@ -350,9 +351,14 @@ type xwallDrainer interface {
 	DrainAndClose(context.Context) error
 }
 
+type xwallCloseTask struct {
+	adapter C.ProxyAdapter
+	ctx     context.Context
+}
+
 type xwallAsyncCloser struct {
 	mu          sync.Mutex
-	queue       []C.ProxyAdapter
+	queue       []xwallCloseTask
 	queued      map[C.ProxyAdapter]struct{}
 	workers     int
 	maxWork     int
@@ -381,6 +387,7 @@ func (c *xwallAsyncCloser) enqueue(adapters []C.ProxyAdapter) {
 		return
 	}
 	c.mu.Lock()
+	taskCtx := c.drainCtx
 	for _, a := range adapters {
 		if a == nil {
 			continue
@@ -389,7 +396,7 @@ func (c *xwallAsyncCloser) enqueue(adapters []C.ProxyAdapter) {
 			continue
 		}
 		c.queued[a] = struct{}{}
-		c.queue = append(c.queue, a)
+		c.queue = append(c.queue, xwallCloseTask{adapter: a, ctx: taskCtx})
 	}
 	for c.workers < c.maxWork && c.workers < len(c.queue) {
 		if c.workers == 0 {
@@ -413,18 +420,18 @@ func (c *xwallAsyncCloser) worker() {
 			c.mu.Unlock()
 			return
 		}
-		ad := c.queue[0]
-		c.queue[0] = nil
+		task := c.queue[0]
+		c.queue[0] = xwallCloseTask{}
 		c.queue = c.queue[1:]
 		if len(c.queue) == 0 {
 			c.queue = nil
 		}
-		parentCtx := c.drainCtx
 		grace := c.drainGrace
 		c.mu.Unlock()
 
+		ad := task.adapter
 		if drainer, ok := ad.(xwallDrainer); ok && grace > 0 {
-			ctx, cancel := context.WithTimeout(parentCtx, grace)
+			ctx, cancel := context.WithTimeout(task.ctx, grace)
 			_ = drainer.DrainAndClose(ctx)
 			cancel()
 		} else {
@@ -437,16 +444,22 @@ func (c *xwallAsyncCloser) worker() {
 	}
 }
 
-func (c *xwallAsyncCloser) wait(ctx context.Context) {
+func (c *xwallAsyncCloser) cancelPending() <-chan struct{} {
 	c.mu.Lock()
 	cancel := c.cancelDrain
-	// Reset drainCtx for any future post-wait use (e.g. in tests).
+	// Advance generation for future post-wait enqueues while keeping all
+	// already-queued tasks bound to the cancelled generation context.
 	c.drainCtx, c.cancelDrain = context.WithCancel(context.Background())
 	idle := c.idle
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+	return idle
+}
+
+func (c *xwallAsyncCloser) wait(ctx context.Context) {
+	idle := c.cancelPending()
 	if idle == nil {
 		return
 	}
@@ -457,6 +470,10 @@ func (c *xwallAsyncCloser) wait(ctx context.Context) {
 }
 
 var replacedXwallCloser = newXwallAsyncCloser(xwallAsyncCloseMaxWorkers)
+
+func init() {
+	provider.SetXwallEvictionHandler(replacedXwallCloser.enqueue)
+}
 
 func collectXwallAdapters(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider, exclude map[C.ProxyAdapter]struct{}) []C.ProxyAdapter {
 	seen := make(map[C.ProxyAdapter]struct{})
@@ -514,6 +531,10 @@ func closeXwallAdaptersWithTimeout(adapters []C.ProxyAdapter, timeout time.Durat
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	// Cancel any pending replaced-adapter drains immediately so they are always
+	// aborted on shutdown even if closing currently active adapters times out.
+	replacedIdle := replacedXwallCloser.cancelPending()
+
 	if len(adapters) > 0 {
 		done := make(chan struct{})
 		var wg sync.WaitGroup
@@ -533,11 +554,15 @@ func closeXwallAdaptersWithTimeout(adapters []C.ProxyAdapter, timeout time.Durat
 		case <-done:
 		case <-ctx.Done():
 			log.Warnln("Timed out closing %d Xwall adapter(s) after %s", len(adapters), timeout)
-			return
 		}
 	}
 
-	replacedXwallCloser.wait(ctx)
+	if replacedIdle != nil {
+		select {
+		case <-replacedIdle:
+		case <-ctx.Done():
+		}
+	}
 }
 
 func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {

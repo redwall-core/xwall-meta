@@ -237,39 +237,39 @@ func TestConvertsV2RayXwallInvalidNoPanic(t *testing.T) {
 	validLine := "xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun#ok"
 
 	invalidLines := []string{
-		"xwall://@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                                         // missing psk
-		"xwall://" + xwallTestPSK + "@example.com:443?path=%2Ftun",                                              // missing pbk
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK,                                      // missing path
-		"xwall://" + xwallTestPSK + "@1.2.3.4:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                         // IP literal missing sni
-		"xwall://" + xwallTestPSK + "@example.com?pbk=" + xwallTestPBK + "&path=%2Ftun",                         // missing port
-		"xwall://" + xwallTestPSK + "@example.com:0?pbk=" + xwallTestPBK + "&path=%2Ftun",                       // zero port
-		"xwall://" + xwallTestPSK + "@example.com:65536?pbk=" + xwallTestPBK + "&path=%2Ftun",                   // port out of range
-		"xwall://" + xwallTestPSK + "@example.com:abc?pbk=" + xwallTestPBK + "&path=%2Ftun",                     // non-numeric port
-		"xwall//" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                      // malformed scheme separator
-		"xwall://" + xwallTestPSK + ":pass@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                // unexpected password
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&pool=0",              // pool too small
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&pool=17",             // pool too large
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&pool=x",              // pool not a number
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&split=2",             // invalid split
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&mode=quic",           // invalid mode
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&mode=stream&split=1", // conflict mode/split
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&fp=edge",             // invalid fp
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&h2_streams=5",        // invalid h2_streams
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&cipher=rc4",          // invalid cipher
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&idle=bad",            // invalid idle
-		"xwall://not-base64!!@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                             // malformed psk
-		"xwall://il-biE6L-33kFOfQb9keGw@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                   // legacy 16-byte psk
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=not-base64!!&path=%2Ftun",                             // malformed pbk
-		"xwall://" + xwallTestPSK + "@:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                                // missing host
-		"xwall://" + xwallTestPSK + "@:example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                    // malformed leading colon authority
+		"xwall://@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                                          // missing psk
+		"xwall://" + xwallTestPSK + "@example.com:443?path=%2Ftun",                                               // missing pbk
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK,                                       // missing path
+		"xwall://" + xwallTestPSK + "@1.2.3.4:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                          // IP literal missing sni
+		"xwall://" + xwallTestPSK + "@example.com?pbk=" + xwallTestPBK + "&path=%2Ftun",                          // missing port
+		"xwall://" + xwallTestPSK + "@example.com:0?pbk=" + xwallTestPBK + "&path=%2Ftun",                        // zero port
+		"xwall://" + xwallTestPSK + "@example.com:65536?pbk=" + xwallTestPBK + "&path=%2Ftun",                    // port out of range
+		"xwall://" + xwallTestPSK + "@example.com:abc?pbk=" + xwallTestPBK + "&path=%2Ftun",                      // non-numeric port
+		"xwall//" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                       // malformed scheme separator
+		"xwall://" + xwallTestPSK + ":pass@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                 // unexpected password
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&pool=0",               // pool too small
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&pool=17",              // pool too large
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&pool=x",               // pool not a number
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&split=2",              // invalid split
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&mode=quic",            // invalid mode
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&mode=stream&split=1",  // conflict mode/split
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&fp=edge",              // invalid fp
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&h2_streams=5",         // invalid h2_streams
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&cipher=rc4",           // invalid cipher
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&idle=bad",             // invalid idle
+		"xwall://not-base64!!@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                              // malformed psk
+		"xwall://il-biE6L-33kFOfQb9keGw@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                    // legacy 16-byte psk
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=not-base64!!&path=%2Ftun",                              // malformed pbk
+		"xwall://" + xwallTestPSK + "@:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                                 // missing host
+		"xwall://" + xwallTestPSK + "@:example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                     // malformed leading colon authority
 		"xwall://" + xwallTestPSK + "@:198.51.100.10:10443?pbk=" + xwallTestPBK + "&sni=example.com&path=%2Ftun", // malformed leading colon IP authority
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&sni=a&sni=b",         // duplicate query key
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&split_path=%2Fb",     // split_path without split mode
-		"xwall://" + xwallTestPSK + "=@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                    // padded base64url psk
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "=&path=%2Ftun",                    // padded base64url pbk
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&unknown=1",           // unknown query param
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2F..%2Ftun",                // invalid path traversal
-		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2F%2Ftun",                  // double slash in path
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&sni=a&sni=b",          // duplicate query key
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&split_path=%2Fb",      // split_path without split mode
+		"xwall://" + xwallTestPSK + "=@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun",                     // padded base64url psk
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "=&path=%2Ftun",                     // padded base64url pbk
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2Ftun&unknown=1",            // unknown query param
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2F..%2Ftun",                 // invalid path traversal
+		"xwall://" + xwallTestPSK + "@example.com:443?pbk=" + xwallTestPBK + "&path=%2F%2Ftun",                   // double slash in path
 	}
 
 	for _, line := range invalidLines {
@@ -334,6 +334,187 @@ func TestConvertsV2RayXwallFragmentValidationAndRedactedWarnings(t *testing.T) {
 	assert.Contains(t, warnPayload, "line 10: split_path not allowed for stream")
 
 	// Strictly redacted: must NEVER leak URI, PSK, PBK, or host.
+	assert.NotContains(t, warnPayload, xwallTestPSK)
+	assert.NotContains(t, warnPayload, xwallTestPBK)
+	assert.NotContains(t, warnPayload, host)
+	assert.NotContains(t, warnPayload, "xwall://")
+}
+
+func TestConvertsV2RayXwallXMine(t *testing.T) {
+	t.Run("minimal domain and ip literals", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			uri        string
+			wantServer string
+			wantPort   string
+			wantName   string
+		}{
+			{
+				name:       "domain",
+				uri:        "xwall://" + xwallTestPSK + "@play.example.com:25565?mode=xmine&pbk=" + xwallTestPBK + "#MC-Domain",
+				wantServer: "play.example.com",
+				wantPort:   "25565",
+				wantName:   "MC-Domain",
+			},
+			{
+				name:       "ipv4 without sni",
+				uri:        "xwall://" + xwallTestPSK + "@198.51.100.10:25565?mode=xmine&pbk=" + xwallTestPBK + "#MC-IPv4",
+				wantServer: "198.51.100.10",
+				wantPort:   "25565",
+				wantName:   "MC-IPv4",
+			},
+			{
+				name:       "ipv6 without sni",
+				uri:        "xwall://" + xwallTestPSK + "@[2001:db8::1]:25565?mode=xmine&pbk=" + xwallTestPBK + "#MC-IPv6",
+				wantServer: "2001:db8::1",
+				wantPort:   "25565",
+				wantName:   "MC-IPv6",
+			},
+			{
+				name:       "bare domain defaults to 25565",
+				uri:        "xwall://" + xwallTestPSK + "@play.example.com?mode=xmine&pbk=" + xwallTestPBK + "#MC-Bare-Domain",
+				wantServer: "play.example.com",
+				wantPort:   "25565",
+				wantName:   "MC-Bare-Domain",
+			},
+			{
+				name:       "bare ipv4 defaults to 25565",
+				uri:        "xwall://" + xwallTestPSK + "@198.51.100.10?mode=xmine&pbk=" + xwallTestPBK + "#MC-Bare-IPv4",
+				wantServer: "198.51.100.10",
+				wantPort:   "25565",
+				wantName:   "MC-Bare-IPv4",
+			},
+			{
+				name:       "bare ipv6 defaults to 25565",
+				uri:        "xwall://" + xwallTestPSK + "@[2001:db8::1]?mode=xmine&pbk=" + xwallTestPBK + "#MC-Bare-IPv6",
+				wantServer: "2001:db8::1",
+				wantPort:   "25565",
+				wantName:   "MC-Bare-IPv6",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				proxies, err := ConvertsV2Ray([]byte(tc.uri))
+				require.NoError(t, err)
+				require.Len(t, proxies, 1)
+				assert.Equal(t, tc.wantName, proxies[0]["name"])
+				assert.Equal(t, "xwall", proxies[0]["type"])
+				assert.Equal(t, "xmine", proxies[0]["transport"])
+				assert.Equal(t, tc.wantServer, proxies[0]["server"])
+				assert.Equal(t, tc.wantPort, proxies[0]["port"])
+				assert.Equal(t, true, proxies[0]["udp"])
+				_, hasH2Mode := proxies[0]["h2-mode"]
+				assert.False(t, hasH2Mode)
+
+				proxy, err := adapter.ParseProxy(proxies[0])
+				require.NoError(t, err)
+				assert.NoError(t, proxy.Close())
+			})
+		}
+	})
+
+	t.Run("full params roundtrip into ParseProxy", func(t *testing.T) {
+		uri := "xwall://" + xwallTestPSK + "@play.example.com:25565?mode=xmine&pbk=" + xwallTestPBK +
+			"&mc_ver=778&mc_host=mc.example.org&mc_user=Steve_99&ul_mbps=4.5&pool=2&idle=60s&cipher=chacha20-poly1305" +
+			"#%D0%9C%D0%B0%D0%B9%D0%BD%20%E2%9B%8F"
+		proxies, err := ConvertsV2Ray([]byte(uri))
+		require.NoError(t, err)
+		require.Len(t, proxies, 1)
+
+		p := proxies[0]
+		assert.Equal(t, "Майн ⛏", p["name"])
+		assert.Equal(t, "xmine", p["transport"])
+		assert.Equal(t, 2, p["pool-size"])
+		assert.Equal(t, "60s", p["idle-pool-timeout"])
+		assert.Equal(t, "chacha20-poly1305", p["cipher"])
+		xm, ok := p["xmine"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, 778, xm["protocol-version"])
+		assert.Equal(t, "mc.example.org", xm["server-address"])
+		assert.Equal(t, "Steve_99", xm["username"])
+		assert.Equal(t, 4.5, xm["max-upload-mbps"])
+
+		proxy, err := adapter.ParseProxy(p)
+		require.NoError(t, err)
+		assert.Equal(t, "play.example.com:25565", proxy.Addr())
+		assert.NoError(t, proxy.Close())
+	})
+}
+
+func TestConvertsV2RayXwallXMineInvalidAndRedactedWarnings(t *testing.T) {
+	sub := log.Subscribe()
+	defer log.UnSubscribe(sub)
+
+	host := "secret-mc.example.com"
+	base := "xwall://" + xwallTestPSK + "@" + host + ":25565?mode=xmine&pbk=" + xwallTestPBK
+	validLine := base + "#ok-xmine"
+
+	badCases := map[string]string{
+		"forbid path":          base + "&path=%2Ftun",
+		"forbid split_path":    base + "&split_path=%2Fup",
+		"forbid sni":           base + "&sni=example.com",
+		"forbid fp":            base + "&fp=chrome",
+		"forbid h2_streams":    base + "&h2_streams=2",
+		"forbid dl":            base + "&dl=dl.example.com:443",
+		"forbid pcs":           base + "&pcs=" + xwallTestPinUp,
+		"bad mc_ver low":       base + "&mc_ver=765",
+		"bad mc_ver nonnum":    base + "&mc_ver=abc",
+		"bad mc_user short":    base + "&mc_user=ab",
+		"bad mc_user long":     base + "&mc_user=abcdefghijklmnopq",
+		"bad mc_user chars":    base + "&mc_user=Steve-1",
+		"bad mc_host slash":    base + "&mc_host=mc.example.org%2Fbad",
+		"bad ul_mbps low":      base + "&ul_mbps=0.1",
+		"bad ul_mbps high":     base + "&ul_mbps=1001",
+		"bad ul_mbps neg":      base + "&ul_mbps=-4",
+		"bad ul_mbps nan":      base + "&ul_mbps=NaN",
+		"bad ul_mbps inf":      base + "&ul_mbps=Inf",
+		"bad fragment ctrl":    base + "#Bad%0ANode",
+		"bad fragment long":    base + "#" + strings.Repeat("x", 129),
+		"mc_ver in h2 mode":    "xwall://" + xwallTestPSK + "@" + host + ":443?pbk=" + xwallTestPBK + "&path=%2Ftun&mc_ver=777",
+		"mc_user in h2 mode":   "xwall://" + xwallTestPSK + "@" + host + ":443?pbk=" + xwallTestPBK + "&path=%2Ftun&mc_user=Steve_1",
+		"bare host in h2 mode": "xwall://" + xwallTestPSK + "@" + host + "?pbk=" + xwallTestPBK + "&path=%2Ftun",
+		"empty port xmine":     "xwall://" + xwallTestPSK + "@" + host + ":?mode=xmine&pbk=" + xwallTestPBK,
+		"zero port xmine":      "xwall://" + xwallTestPSK + "@" + host + ":0?mode=xmine&pbk=" + xwallTestPBK,
+		"bracketed ipv4 xmine": "xwall://" + xwallTestPSK + "@[198.51.100.10]?mode=xmine&pbk=" + xwallTestPBK,
+	}
+
+	for name, badURI := range badCases {
+		t.Run(name, func(t *testing.T) {
+			proxies, err := ConvertsV2Ray([]byte(badURI + "\n" + validLine))
+			require.NoError(t, err)
+			require.Len(t, proxies, 1)
+			assert.Equal(t, "ok-xmine", proxies[0]["name"])
+		})
+	}
+
+	// Verify redacted warning for a batch with hostile xmine entries.
+	batch := strings.Join([]string{
+		validLine,
+		base + "&path=%2Fsecret#conflict-path",
+		base + "&sni=example.com#conflict-sni",
+		base + "&mc_user=bad-user#bad-user",
+		base + "#bad%0d%0actrl",
+	}, "\n")
+	proxies, err := ConvertsV2Ray([]byte(batch))
+	require.NoError(t, err)
+	require.Len(t, proxies, 1)
+
+	var warnPayload string
+	deadline := time.After(2 * time.Second)
+	for warnPayload == "" {
+		select {
+		case ev := <-sub:
+			if ev.LogLevel == log.WARNING && strings.Contains(ev.Payload, "rejected 4/5 entries") {
+				warnPayload = ev.Payload
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for redacted xmine subscription warning")
+		}
+	}
+	assert.Contains(t, warnPayload, "line 2: path not allowed for xmine")
+	assert.Contains(t, warnPayload, "line 3: sni not allowed for xmine")
+	assert.Contains(t, warnPayload, "line 4: invalid mc_user")
+	assert.Contains(t, warnPayload, "line 5: control character in fragment")
 	assert.NotContains(t, warnPayload, xwallTestPSK)
 	assert.NotContains(t, warnPayload, xwallTestPBK)
 	assert.NotContains(t, warnPayload, host)

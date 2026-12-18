@@ -312,6 +312,34 @@ func (m *mockXwallAdapter) Close() error {
 	return nil
 }
 
+func newTestXMineProxy(t *testing.T, name string) C.Proxy {
+	t.Helper()
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	psk := make([]byte, 32)
+	if _, err := rand.Read(psk); err != nil {
+		t.Fatal(err)
+	}
+	p, err := adapter.ParseProxy(map[string]any{
+		"name":       name,
+		"type":       "xwall",
+		"transport":  "xmine",
+		"server":     "play.example.com",
+		"port":       25565,
+		"psk":        base64.RawURLEncoding.EncodeToString(psk),
+		"public-key": base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()),
+	})
+	if err != nil {
+		t.Fatalf("ParseProxy(%s): %v", name, err)
+	}
+	if p.Type() != C.Xwall {
+		t.Fatalf("ParseProxy(%s).Type() = %v, want %v", name, p.Type(), C.Xwall)
+	}
+	return p
+}
+
 func TestShutdownClosesActiveXwallProxiesAndProviders(t *testing.T) {
 	prevProxies := tunnel.Proxies()
 	prevProviders := tunnel.Providers()
@@ -319,10 +347,12 @@ func TestShutdownClosesActiveXwallProxiesAndProviders(t *testing.T) {
 
 	directH2 := newTestXwallProxy(t, "shutdown-h2")
 	directXDrop := newTestXDropProxy(t, "shutdown-xdrop")
+	directXMine := newTestXMineProxy(t, "shutdown-xmine")
 	provXDrop := newTestXDropProxy(t, "shutdown-prov-xdrop")
 	defer func() {
 		_ = directH2.Close()
 		_ = directXDrop.Close()
+		_ = directXMine.Close()
 		_ = provXDrop.Close()
 	}()
 
@@ -336,6 +366,7 @@ func TestShutdownClosesActiveXwallProxiesAndProviders(t *testing.T) {
 	tunnel.UpdateProxies(map[string]C.Proxy{
 		"shutdown-h2":    directH2,
 		"shutdown-xdrop": directXDrop,
+		"shutdown-xmine": directXMine,
 	}, map[string]P.ProxyProvider{
 		"shutdown-sub": prov,
 	})
@@ -351,6 +382,7 @@ func TestShutdownClosesActiveXwallProxiesAndProviders(t *testing.T) {
 	}{
 		{name: "direct-h2", p: directH2},
 		{name: "direct-xdrop", p: directXDrop},
+		{name: "direct-xmine", p: directXMine},
 		{name: "provider-xdrop", p: provXDrop},
 	} {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)

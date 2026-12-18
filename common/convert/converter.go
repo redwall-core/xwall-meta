@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -731,6 +732,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 		case "xwall":
 			// xwall://<psk>@<host>:<port>?pbk=<pub>&path=<path>[&split_path=<path>][&sni=name][&mode=stream|split|packet-up][&fp=chrome|firefox|safari|randomized][&pool=2][&idle=120s][&h2_streams=1][&dl=host:port][&dl_sni=name][&pcs=sha256hex][&dl_pcs=sha256hex][&cipher=aes-256-gcm]#<NodeName>
+			// xwall://<psk>@<host>[:<port>]?mode=xmine&pbk=<pub>[&mc_ver=777][&mc_host=play.example.com][&mc_user=Steve_99][&ul_mbps=4.5][&pool=1][&idle=120s][&cipher=aes-256-gcm]#<NodeName>
 			xwallTotal++
 			rejectXwall := func(reason string) {
 				xwallRejected = append(xwallRejected, fmt.Sprintf("line %d: %s", lineNum, reason))
@@ -761,25 +763,55 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				rejectXwall("missing host:port")
 				continue
 			}
-			server, portStr, err := net.SplitHostPort(link.Host)
-			if err != nil || server == "" {
-				rejectXwall("invalid host:port")
-				continue
-			}
-			portNum, err := strconv.Atoi(portStr)
-			if err != nil || portNum < 1 || portNum > 65535 {
-				rejectXwall("invalid port")
-				continue
-			}
 			query, qerr := url.ParseQuery(link.RawQuery)
 			if qerr != nil {
 				rejectXwall("invalid query string")
 				continue
 			}
+			mode := query.Get("mode")
+
+			var server, portStr string
+			if h, p, splitErr := net.SplitHostPort(link.Host); splitErr == nil {
+				if h == "" {
+					rejectXwall("invalid host:port")
+					continue
+				}
+				portNum, perr := strconv.Atoi(p)
+				if perr != nil || portNum < 1 || portNum > 65535 {
+					rejectXwall("invalid port")
+					continue
+				}
+				server = h
+				portStr = p
+			} else if mode == "xmine" {
+				// Bare host for XMINE defaults to Minecraft port 25565 directly
+				// (without invoking net.DefaultResolver.LookupSRV).
+				rawHost := link.Host
+				if strings.HasPrefix(rawHost, "[") && strings.HasSuffix(rawHost, "]") {
+					bare := rawHost[1 : len(rawHost)-1]
+					ip, ipErr := netip.ParseAddr(bare)
+					if ipErr != nil || !ip.Is6() {
+						rejectXwall("invalid host:port")
+						continue
+					}
+					server = bare
+					portStr = "25565"
+				} else if !strings.Contains(rawHost, ":") {
+					server = rawHost
+					portStr = "25565"
+				} else {
+					rejectXwall("invalid host:port")
+					continue
+				}
+			} else {
+				rejectXwall("invalid host:port")
+				continue
+			}
 			queryRejectReason := ""
 			for k, vals := range query {
 				switch k {
-				case "pbk", "sni", "path", "split_path", "mode", "fp", "pool", "idle", "h2_streams", "dl", "cipher", "pcs", "dl_sni", "dl_pcs":
+				case "pbk", "sni", "path", "split_path", "mode", "fp", "pool", "idle", "h2_streams", "dl", "cipher", "pcs", "dl_sni", "dl_pcs",
+					"mc_ver", "mc_host", "mc_user", "ul_mbps":
 				default:
 					queryRejectReason = "unknown query parameter"
 				}
@@ -810,6 +842,122 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				rejectXwall("invalid public key")
 				continue
 			}
+
+			if mode == "xmine" {
+				forbiddenReason := ""
+				for _, forbidden := range []string{"path", "split_path", "sni", "fp", "h2_streams", "dl", "dl_sni", "pcs", "dl_pcs"} {
+					if query.Has(forbidden) {
+						forbiddenReason = forbidden + " not allowed for xmine"
+						break
+					}
+				}
+				if forbiddenReason != "" {
+					rejectXwall(forbiddenReason)
+					continue
+				}
+				if _, ipErr := netip.ParseAddr(server); ipErr != nil {
+					if !validXwallXMineServerAddress(server) {
+						rejectXwall("invalid server hostname")
+						continue
+					}
+				}
+
+				xwall := make(map[string]any, 12)
+				xwall["type"] = "xwall"
+				xwall["transport"] = "xmine"
+				xwall["server"] = server
+				xwall["port"] = portStr
+				xwall["psk"] = psk
+				xwall["public-key"] = pbk
+				xwall["udp"] = true
+
+				xmineOpts := make(map[string]any, 4)
+				if query.Has("mc_ver") {
+					verStr := query.Get("mc_ver")
+					ver, verr := strconv.Atoi(verStr)
+					if verr != nil || ver < 766 || ver > 100000 {
+						rejectXwall("invalid mc_ver")
+						continue
+					}
+					xmineOpts["protocol-version"] = ver
+				}
+				if mcHost := query.Get("mc_host"); mcHost != "" {
+					if !validXwallXMineServerAddress(mcHost) {
+						rejectXwall("invalid mc_host")
+						continue
+					}
+					xmineOpts["server-address"] = mcHost
+				}
+				if mcUser := query.Get("mc_user"); mcUser != "" {
+					if !validXwallXMineUsername(mcUser) {
+						rejectXwall("invalid mc_user")
+						continue
+					}
+					xmineOpts["username"] = mcUser
+				}
+				if ulStr := query.Get("ul_mbps"); ulStr != "" {
+					ul, uerr := strconv.ParseFloat(ulStr, 64)
+					if uerr != nil || math.IsNaN(ul) || math.IsInf(ul, 0) || (ul != 0 && (ul < 0.5 || ul > 1000.0)) {
+						rejectXwall("invalid ul_mbps")
+						continue
+					}
+					if ul > 0 {
+						xmineOpts["max-upload-mbps"] = ul
+					}
+				}
+				if len(xmineOpts) > 0 {
+					xwall["xmine"] = xmineOpts
+				}
+
+				if poolStr := query.Get("pool"); poolStr != "" {
+					pool, err := strconv.Atoi(poolStr)
+					if err != nil || pool < 1 || pool > 16 {
+						rejectXwall("invalid pool")
+						continue
+					}
+					xwall["pool-size"] = pool
+				}
+				if rawCipher := query.Get("cipher"); rawCipher != "" {
+					cipher := strings.ToLower(strings.TrimSpace(rawCipher))
+					switch cipher {
+					case "chacha20-poly1305", "aes-256-gcm", "aes-128-gcm":
+						xwall["cipher"] = cipher
+					default:
+						rejectXwall("invalid cipher")
+						continue
+					}
+				}
+				if idle := query.Get("idle"); idle != "" {
+					d, ierr := time.ParseDuration(idle)
+					if ierr != nil || d < 0 {
+						rejectXwall("invalid idle duration")
+						continue
+					}
+					xwall["idle-pool-timeout"] = idle
+				}
+
+				remarks := link.Fragment
+				if remarks == "" {
+					remarks = fmt.Sprintf("%s:%s", server, portStr)
+				}
+				xwall["name"] = uniqueName(names, remarks)
+
+				proxies = append(proxies, xwall)
+				continue
+			}
+
+			xmineOnlyReason := ""
+			for _, xmOnly := range []string{"mc_ver", "mc_host", "mc_user", "ul_mbps"} {
+				if query.Has(xmOnly) {
+					xmineOnlyReason = xmOnly + " requires mode=xmine"
+					break
+				}
+			}
+			if xmineOnlyReason != "" {
+				rejectXwall(xmineOnlyReason)
+				continue
+			}
+
 			path := query.Get("path")
 			if !validXwallHTTPPath(path) {
 				rejectXwall("invalid path")
@@ -849,7 +997,6 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				xwall["pool-size"] = pool
 			}
 
-			mode := query.Get("mode")
 			if mode != "" && mode != "stream" && mode != "split" && mode != "packet-up" {
 				rejectXwall("invalid mode")
 				continue
@@ -976,6 +1123,9 @@ func validateXwallURIFragment(frag string) string {
 	if frag == "" {
 		return ""
 	}
+	if !utf8.ValidString(frag) {
+		return "fragment contains invalid UTF-8"
+	}
 	if utf8.RuneCountInString(frag) > maxXwallFragmentRunes {
 		return "fragment exceeds 128 characters"
 	}
@@ -1080,6 +1230,32 @@ func validXwallCertSHA256(pin string) bool {
 		c := pin[i]
 		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func validXwallXMineUsername(name string) bool {
+	if len(name) < 3 || len(name) > 16 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func validXwallXMineServerAddress(host string) bool {
+	if len(host) == 0 || len(host) > 255 || strings.TrimSpace(host) != host || strings.ContainsAny(host, " \t\r\n/\\") {
+		return false
+	}
+	for _, r := range host {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
 			return false
 		}
 	}

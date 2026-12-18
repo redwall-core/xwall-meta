@@ -68,11 +68,19 @@ type XwallXDropOption struct {
 	MaxRateMbps             int    `proxy:"max-rate-mbps,omitempty"`
 }
 
+type XwallXMineOption struct {
+	ProtocolVersion int     `proxy:"protocol-version,omitempty"`
+	ServerAddress   string  `proxy:"server-address,omitempty"`
+	Username        string  `proxy:"username,omitempty"`
+	MaxUploadMbps   float64 `proxy:"max-upload-mbps,omitempty"`
+}
+
 type XwallOption struct {
 	BasicOption
 	Name                  string            `proxy:"name"`
 	Transport             string            `proxy:"transport,omitempty"`
 	XDrop                 *XwallXDropOption `proxy:"xdrop,omitempty"`
+	XMine                 *XwallXMineOption `proxy:"xmine,omitempty"`
 	Server                string            `proxy:"server,omitempty"`
 	Port                  int               `proxy:"port,omitempty"`
 	PSK                   string            `proxy:"psk"`
@@ -211,7 +219,9 @@ func (x *Xwall) releaseActive() {
 func NewXwall(option XwallOption) (*Xwall, error) {
 	transport := strings.ToLower(strings.TrimSpace(option.Transport))
 	isXDrop := transport == "xdrop"
+	isXMine := transport == "xmine"
 
+	port := option.Port
 	if !isXDrop {
 		if option.XDrop != nil {
 			return nil, errors.New("xwall: xdrop config block requires transport: xdrop")
@@ -219,9 +229,15 @@ func NewXwall(option XwallOption) (*Xwall, error) {
 		if option.Server == "" {
 			return nil, errors.New("xwall: missing server")
 		}
-		if option.Port <= 0 || option.Port > 65535 {
+		if isXMine && port == 0 {
+			port = 25565
+		}
+		if port <= 0 || port > 65535 {
 			return nil, fmt.Errorf("xwall: invalid port: %d", option.Port)
 		}
+	}
+	if !isXMine && option.XMine != nil {
+		return nil, errors.New("xwall: xmine config block requires transport: xmine")
 	}
 	if option.PSK == "" {
 		return nil, errors.New("xwall: missing psk")
@@ -237,7 +253,7 @@ func NewXwall(option XwallOption) (*Xwall, error) {
 	if publicKey == "" {
 		return nil, errors.New("xwall: missing public-key")
 	}
-	if !isXDrop && strings.TrimSpace(option.Path) == "" {
+	if !isXDrop && !isXMine && strings.TrimSpace(option.Path) == "" {
 		return nil, errors.New("xwall: missing path")
 	}
 
@@ -279,7 +295,10 @@ func NewXwall(option XwallOption) (*Xwall, error) {
 		if err != nil {
 			return nil, fmt.Errorf("xwall: invalid idle-pool-timeout %q: %w", option.IdlePoolTimeout, err)
 		}
-		if d <= 0 {
+		if d < 0 {
+			return nil, fmt.Errorf("xwall: idle-pool-timeout must be >= 0, got %q", option.IdlePoolTimeout)
+		}
+		if d == 0 {
 			idlePoolTimeout = -1 // disable idle pool scale-down
 		} else {
 			idlePoolTimeout = d
@@ -293,6 +312,7 @@ func NewXwall(option XwallOption) (*Xwall, error) {
 
 	var addr string
 	var xdropCfg *xwallclient.XDropConfig
+	var xmineCfg *xwallclient.XMineConfig
 	if isXDrop {
 		if option.XDrop == nil {
 			return nil, errors.New("xwall: missing xdrop config block for transport xdrop")
@@ -350,7 +370,21 @@ func NewXwall(option XwallOption) (*Xwall, error) {
 		}
 		addr = "xdrop:" + backendName
 	} else {
-		addr = net.JoinHostPort(option.Server, strconv.Itoa(option.Port))
+		// Always pass explicit host:port to xwallclient.Config so xmine never
+		// falls back to net.DefaultResolver.LookupSRV (which mihomo disables).
+		addr = net.JoinHostPort(option.Server, strconv.Itoa(port))
+		if isXMine {
+			if h2Mode != "" || option.H2Streams != 0 || option.MaxEachPostBytes != 0 || option.PacketUpConcurrency != 0 {
+				return nil, errors.New("xwall: HTTP/2 options (h2-mode, h2-streams, max-each-post-bytes, packet-up-concurrency) are not allowed with transport: xmine")
+			}
+			xmineCfg = &xwallclient.XMineConfig{}
+			if option.XMine != nil {
+				xmineCfg.ProtocolVersion = option.XMine.ProtocolVersion
+				xmineCfg.ServerAddress = strings.TrimSpace(option.XMine.ServerAddress)
+				xmineCfg.Username = strings.TrimSpace(option.XMine.Username)
+				xmineCfg.MaxUploadMbps = option.XMine.MaxUploadMbps
+			}
+		}
 	}
 
 	outbound := &Xwall{
@@ -373,6 +407,7 @@ func NewXwall(option XwallOption) (*Xwall, error) {
 	client, err := xwallclient.NewClient(xwallclient.Config{
 		Transport:             transport,
 		XDrop:                 xdropCfg,
+		XMine:                 xmineCfg,
 		ServerAddr:            addr,
 		DownlinkAddr:          option.DownlinkAddr,
 		DownlinkSNI:           option.DownlinkSNI,
@@ -422,6 +457,10 @@ func (c *xwallTrackedConn) Upstream() any {
 	return c.Conn
 }
 
+func (*xwallTrackedConn) XwallGracefulDrain() bool {
+	return true
+}
+
 // xwallPacketConn adapts the xwall FullCone UDP flow to the address types used
 // inside the kernel, preserving domain destinations for remote resolution.
 type xwallPacketConn struct {
@@ -436,6 +475,10 @@ func (c *xwallPacketConn) Close() error {
 		c.once.Do(c.release)
 	}
 	return err
+}
+
+func (*xwallPacketConn) XwallGracefulDrain() bool {
+	return true
 }
 
 func (c *xwallPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {

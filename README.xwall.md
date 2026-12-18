@@ -7,7 +7,7 @@
 ## English
 
 **xwall-meta** is an independent desktop client core fork integrating the
-[xwall v2.0.1](https://github.com/redwall-core/xwall) TCP-only transport
+[xwall v2.1.0](https://github.com/redwall-core/xwall) TCP-only transport
 protocol as a first-class outbound proxy type.
 
 It is distributed under the terms of the **GNU General Public License v3.0**
@@ -19,19 +19,24 @@ It is distributed under the terms of the **GNU General Public License v3.0**
 engineered for high-censorship networks (TSPU/DPI):
 
 - Genuine HTTP/2 transport over TLS 1.3 via uTLS (`chrome`, `firefox`, `safari`,
-  `randomized`) behind Nginx or a standalone TLS edge, paired with a hybrid
-  post-quantum `X25519 + ML-KEM-1024 + 256-bit PSK` end-to-end key exchange
-  (`HKDF-SHA384` / `SHA-384` transcript) and `AES-256-GCM` default AEAD;
-- Four carrier modes: `stream` (full-duplex HTTP/2 POST), `split` (GET downlink
+  `randomized`) with a built-in Chrome 155 HTTP/2 framer (`chromeH2Conn`,
+  `uTLS HelloChrome_155`, `16401 B` TLS records, `~0.4 WU/MiB`) behind Nginx or
+  a standalone TLS edge, paired with a hybrid post-quantum
+  `X25519 + ML-KEM-1024 + 256-bit PSK` end-to-end key exchange (`HKDF-SHA384` /
+  `SHA-384` transcript) and `AES-256-GCM` default AEAD;
+- Five carrier modes: `stream` (full-duplex HTTP/2 POST), `split` (GET downlink
   + streaming POST uplink), `packet-up` (buffering-CDN/Cloudflare-compatible GET
-  downlink + finite chunked POST uplinks), and `xdrop` (asynchronous cloud
-  object-storage carrier: S3 SigV4 with `0 LIST` data plane, or Google Drive
-  API v3 using `files.list` lookups as a higher-latency emergency whitelist
-  fallback);
+  downlink + finite chunked POST uplinks), `xmine` (Minecraft Java Edition TCP
+  `:25565` masquerade carrier with `pool-size: 1` default, bare-host `:25565`
+  default port, optional `max-upload-mbps` pacing, and `< 1 s` fail-fast on
+  invalid PSK or removed user), and `xdrop` (asynchronous cloud object-storage
+  carrier: S3 SigV4 with `0 LIST` data plane, or Google Drive API v3 using
+  `files.list` lookups as a higher-latency emergency whitelist fallback);
 - Warm-pool multiplexing with zero-drop stream migration across reset links,
-  45-second cold-dial timeout budget for `xdrop` sessions, and graceful drain
-  (`3 s` grace window for in-flight streams, immediate close when idle) on hot
-  config reloads and clean shutdown;
+  45-second cold-dial timeout budget for `xdrop` sessions, and seamless hitless
+  hot-reload (`xwallReloadDrainGrace = 60 s`) across `proxies:` and
+  `proxy-providers:` + `select` groups, with immediate cancellation of the
+  entire drain queue on `Shutdown()`;
 - Strict 3-lane priority QoS (control and realtime traffic preempt bulk transfers);
 - FullCone UDP-over-TCP relay for latency-sensitive applications.
 
@@ -141,16 +146,40 @@ proxies:
       # tls-cert-sha256: "<64-hex-sha256>"
       # token-tls-cert-sha256: "<64-hex-sha256>"  # optional pin for OAuth2 token_url
       # max-rate-mbps: 0
+
+  - name: "my-xmine-node"
+    type: xwall
+    transport: xmine
+    server: play.example.com   # domain or IPv4/IPv6 literal (no TLS/SNI or path required)
+    port: 25565                # optional for xmine (defaults to 25565; no system SRV lookup via net.DefaultResolver)
+    psk: "base64url_psk"
+    public-key: "base64url_pk"
+    # pool-size: 1             # default 1 for xmine
+    # cipher: aes-256-gcm      # aes-256-gcm (default), chacha20-poly1305, or aes-128-gcm
+    # udp: true                # UDP-over-TCP relay, enabled by default
+    xmine:                     # optional block
+      protocol-version: 777    # Minecraft Java protocol version (766..100000, default 777)
+      # server-address: "mc.example.com"  # optional Handshake server_address override
+      # username: "Steve_99"              # optional 3..16 [A-Za-z0-9_]
+      # max-upload-mbps: 0                # optional upload pacing cap in Mbps (0 = unlimited, or 0.5..1000)
 ```
 
-Subscription links in the canonical `xwall://` format are supported (with
-strict `#fragment` validation rejecting Unicode control characters and names
-over `128` runes, plus redacted per-line warning logs that report only line
-numbers and error classes without exposing URIs, hosts, or secrets):
+Subscription links are handled by a unified strict `xwall://` URI parser
+(supporting bracketed `[ipv6]` literals, rejecting empty `mc_ver=`, enforcing
+strict UTF-8 `#fragment` validation that rejects Unicode control characters and
+names over `128` runes, and emitting redacted per-line warning logs that report
+only line numbers and error classes without exposing URIs, hosts, or secrets):
 
 ```text
 xwall://<psk>@<host>:<port>?pbk=<pub>&path=<secret_path>[&split_path=<path>][&sni=name][&mode=stream|split|packet-up][&fp=chrome|firefox|safari|randomized][&pool=2][&idle=120s][&h2_streams=1][&dl=host:port][&dl_sni=name][&pcs=sha256hex][&dl_pcs=sha256hex][&cipher=aes-256-gcm]#<NodeName>
+xwall://<psk>@<host>[:<port>]?mode=xmine&pbk=<pub>[&mc_ver=777][&mc_host=play.example.com][&mc_user=Steve_99][&ul_mbps=4.5][&pool=1][&idle=120s][&cipher=aes-256-gcm]#<NodeName>
 ```
+
+> **Note (`xmine` default port & DNS SRV):** When `port` is omitted (or `0` in
+> YAML) for `transport: xmine` / `mode=xmine`, `xwall-meta` defaults directly to
+> port `25565` and always passes an explicit `host:port` to `xwallclient`. It
+> intentionally does not invoke `net.DefaultResolver.LookupSRV` (system resolver
+> calls are disabled in `mihomo`).
 
 ### License
 
@@ -164,7 +193,7 @@ apply. See [LICENSE](LICENSE).
 
 **xwall-meta** — независимый форк десктопного прокси-ядра (`desktop client core`)
 со встроенной поддержкой транспортного протокола
-[xwall v2.0.1](https://github.com/redwall-core/xwall) — TCP-only транспорта для
+[xwall v2.1.0](https://github.com/redwall-core/xwall) — TCP-only транспорта для
 сетей с активной цензурой (ТСПУ/DPI).
 
 Распространяется по лицензии **GNU GPL v3.0** (см. [LICENSE](LICENSE)),
@@ -200,12 +229,24 @@ TUN-стек работает из коробки.
 > лишние запросы к API S3 / Google Drive. Размещайте `xdrop`-узлы только в
 > ручных группах `select`.
 
-См. английский раздел выше — формат YAML единый (поддерживаются `stream`,
-`split`, `packet-up`, `xdrop` `s3` с `0 LIST` на data plane и `gdrive` как
-высоколатентный аварийный fallback на `files.list`, включая `max-rate-mbps` и
-`token-tls-cert-sha256`, 45-секундный cold-dial бюджет для `xdrop`, graceful
-drain на горячей перезагрузке и чистое завершение при shutdown, а также подписки
-`xwall://` со строгой валидацией `#fragment` и redacted-предупреждениями).
+См. английский раздел выше — формат YAML единый (поддерживаются:
+
+- HTTP/2-клиент на встроенном Chrome 155 фреймере (`chromeH2Conn`,
+  `uTLS HelloChrome_155`, TLS-рекорды `16401 B`, `~0.4 WU/MiB`) для режимов
+  `stream`, `split` и `packet-up`;
+- `transport: xmine` (маскировка под Minecraft Java TCP `:25565`, YAML-блок
+  `xmine` и подписки `xwall://...?mode=xmine`, порт по умолчанию `25565` для
+  bare-host, `pool-size: 1`, опциональный `max-upload-mbps` и fail-fast `< 1 s`
+  при неверном PSK или удалённом пользователе);
+- `transport: xdrop` (`s3` с `0 LIST` на data plane и `gdrive` как
+  высоколатентный аварийный fallback на `files.list`, включая `max-rate-mbps`,
+  `token-tls-cert-sha256` и 45-секундный cold-dial бюджет);
+- бесшовный hitless hot-reload (`xwallReloadDrainGrace = 60 s`) для `proxies:` и
+  `proxy-providers:` + `select`-групп с мгновенной отменой всей очереди дренажа
+  при `Shutdown()`;
+- единый строгий парсер `xwall://` URI с поддержкой `[ipv6]` в квадратных
+  скобках, валидацией UTF-8 `#fragment`, отказом пустых `mc_ver=` и
+  redacted-предупреждениями).
 
 ### Лицензия
 

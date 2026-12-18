@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/common/convert"
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/yaml"
 	"github.com/metacubex/mihomo/component/age"
@@ -100,6 +102,36 @@ func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils
 	bp.healthCheck.registerHealthCheckTask(url, expectedStatus, filter, interval)
 }
 
+type xwallDrainer interface {
+	DrainAndClose(context.Context) error
+}
+
+type xwallGracefulConn interface {
+	XwallGracefulDrain() bool
+}
+
+const defaultXwallEvictDrainGrace = 60 * time.Second
+
+var (
+	xwallEvictHandlerMu sync.RWMutex
+	xwallEvictHandler   func([]C.ProxyAdapter)
+)
+
+// SetXwallEvictionHandler registers the async drain handler used when a
+// ProxyProvider replaces or closes Xwall adapters.
+func SetXwallEvictionHandler(fn func([]C.ProxyAdapter)) {
+	xwallEvictHandlerMu.Lock()
+	xwallEvictHandler = fn
+	xwallEvictHandlerMu.Unlock()
+}
+
+func isXwallGracefulTracker(c statistic.Tracker) bool {
+	_, ok := N.FindUpstream[xwallGracefulConn](c, func(x xwallGracefulConn) bool {
+		return x.XwallGracefulDrain()
+	})
+	return ok
+}
+
 func closeEvictedXwallProxies(oldProxies, newProxies []C.Proxy) {
 	if len(oldProxies) == 0 {
 		return
@@ -131,8 +163,24 @@ func closeEvictedXwallProxies(oldProxies, newProxies []C.Proxy) {
 		seen[a] = struct{}{}
 		toClose = append(toClose, a)
 	}
+	if len(toClose) == 0 {
+		return
+	}
+	xwallEvictHandlerMu.RLock()
+	handler := xwallEvictHandler
+	xwallEvictHandlerMu.RUnlock()
+	if handler != nil {
+		handler(toClose)
+		return
+	}
 	for _, a := range toClose {
 		go func(ad C.ProxyAdapter) {
+			if drainer, ok := ad.(xwallDrainer); ok {
+				ctx, cancel := context.WithTimeout(context.Background(), defaultXwallEvictDrainGrace)
+				_ = drainer.DrainAndClose(ctx)
+				cancel()
+				return
+			}
 			_ = ad.Close()
 		}(a)
 	}
@@ -207,6 +255,9 @@ func (pp *proxySetProvider) Initial() error {
 
 func (pp *proxySetProvider) closeAllConnections() {
 	statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
+		if isXwallGracefulTracker(c) {
+			return true
+		}
 		for _, chain := range c.ProviderChains() {
 			if chain == pp.Name() {
 				_ = c.Close()
