@@ -1133,6 +1133,9 @@ func validateXwallURIFragment(frag string) string {
 		if unicode.IsControl(r) {
 			return "control character in fragment"
 		}
+		if unicode.Is(unicode.Cf, r) {
+			return "format character in fragment"
+		}
 	}
 	return ""
 }
@@ -1183,13 +1186,38 @@ func decodeBase64urlKey(s string, size int) ([]byte, bool) {
 func validXwallPSKEntropy(psk []byte) bool {
 	var seen [256]bool
 	distinct := 0
+	zeroRun := 0
 	for _, v := range psk {
 		if !seen[v] {
 			seen[v] = true
 			distinct++
 		}
+		if v == 0 {
+			zeroRun++
+			if zeroRun >= 8 {
+				return false
+			}
+		} else {
+			zeroRun = 0
+		}
 	}
-	return distinct >= 12
+	if distinct < 16 {
+		return false
+	}
+	if len(psk) >= 3 {
+		step := psk[1] - psk[0]
+		constStep := true
+		for i := 2; i < len(psk); i++ {
+			if psk[i]-psk[i-1] != step {
+				constStep = false
+				break
+			}
+		}
+		if constStep {
+			return false
+		}
+	}
+	return true
 }
 
 func validXwallSNI(sni string) bool {
@@ -1251,11 +1279,11 @@ func validXwallXMineUsername(name string) bool {
 }
 
 func validXwallXMineServerAddress(host string) bool {
-	if len(host) == 0 || len(host) > 255 || strings.TrimSpace(host) != host || strings.ContainsAny(host, " \t\r\n/\\") {
+	if len(host) == 0 || len(host) > 255 || !utf8.ValidString(host) || strings.TrimSpace(host) != host || strings.ContainsAny(host, " \t\r\n/\\") {
 		return false
 	}
 	for _, r := range host {
-		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return false
 		}
 	}

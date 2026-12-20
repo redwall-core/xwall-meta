@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	xwallTestPSK   = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+	xwallTestPSK   = "7kP2mN9vQ4wR8tX1yZ5bC0dF3gH6jL_aS-eU1iO4pM8"
 	xwallTestPBK   = "JAeaYRmFb4T28IQIIr8kvRwxfpWJr0-LURKgJqtH-wM"
 	xwallTestPinUp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	xwallTestPinDL = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"

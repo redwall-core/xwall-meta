@@ -766,14 +766,6 @@ func shouldStopRetry(err error) bool {
 	if errors.As(err, &perm) && perm.Permanent() {
 		return true
 	}
-	if err != nil {
-		msg := err.Error()
-		if strings.Contains(msg, "xwall carrier: permanent transport error") ||
-			strings.Contains(msg, "xwall carrier: authentication rejected") ||
-			strings.Contains(msg, "xwall h2: server rejected link with HTTP 404") {
-			return true
-		}
-	}
 	return false
 }
 

@@ -252,3 +252,98 @@ func TestDrainAndCloseMultipleActiveConnections(t *testing.T) {
 		t.Fatal("DrainAndClose did not finish after all active connections closed")
 	}
 }
+
+func TestAutoCloseProxyAdapterCloseInterruptsDrain(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping autoCloseProxyAdapter close-interrupts-drain test in short mode")
+	}
+
+	srvHost, srvPort, pubB64, pskB64 := startLocalXMineServer(t)
+
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp echo: %v", err)
+	}
+	t.Cleanup(func() { _ = tcpLn.Close() })
+	go func() {
+		for {
+			c, aerr := tcpLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	tcpEchoPort := uint16(tcpLn.Addr().(*net.TCPAddr).Port)
+
+	raw, err := outbound.NewXwall(outbound.XwallOption{
+		Name:      "autoclose-interrupt-drain",
+		Transport: "xmine",
+		Server:    srvHost,
+		Port:      srvPort,
+		PSK:       pskB64,
+		PublicKey: pubB64,
+		XMine: &outbound.XwallXMineOption{
+			ProtocolVersion: 777,
+			ServerAddress:   "play.example.com",
+			Username:        "DrainInt",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewXwall: %v", err)
+	}
+	wrapped := outbound.NewAutoCloseProxyAdapter(raw)
+	t.Cleanup(func() { _ = wrapped.Close() })
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer dialCancel()
+	conn, err := wrapped.DialContext(dialCtx, &C.Metadata{
+		Host:    "127.0.0.1",
+		DstPort: tcpEchoPort,
+		NetWork: C.TCP,
+	})
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	drainer, ok := wrapped.(interface{ DrainAndClose(context.Context) error })
+	if !ok {
+		t.Fatal("autoCloseProxyAdapter does not implement DrainAndClose")
+	}
+
+	drainDone := make(chan error, 1)
+	go func() {
+		dctx, dcancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer dcancel()
+		drainDone <- drainer.DrainAndClose(dctx)
+	}()
+
+	// Wait briefly until DrainAndClose is actively waiting on the open stream.
+	select {
+	case err := <-drainDone:
+		t.Fatalf("DrainAndClose finished prematurely while stream was active: %v", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Direct Close() must interrupt the 60s DrainAndClose immediately without blocking.
+	start := time.Now()
+	if err := wrapped.Close(); err != nil {
+		t.Fatalf("wrapped.Close(): %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("wrapped.Close() blocked for %v while DrainAndClose was active, want immediate (< 500ms)", elapsed)
+	}
+
+	select {
+	case err := <-drainDone:
+		if err != nil {
+			t.Fatalf("DrainAndClose after Close() returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("DrainAndClose did not unblock after concurrent Close()")
+	}
+}

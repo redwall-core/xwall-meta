@@ -351,6 +351,10 @@ type xwallDrainer interface {
 	DrainAndClose(context.Context) error
 }
 
+type xwallDrainStarter interface {
+	StartDrain() bool
+}
+
 type xwallCloseTask struct {
 	adapter C.ProxyAdapter
 	ctx     context.Context
@@ -361,6 +365,7 @@ type xwallAsyncCloser struct {
 	queue       []xwallCloseTask
 	queued      map[C.ProxyAdapter]struct{}
 	workers     int
+	fastClosers int
 	maxWork     int
 	drainGrace  time.Duration
 	drainCtx    context.Context
@@ -382,10 +387,24 @@ func newXwallAsyncCloser(maxWorkers int) *xwallAsyncCloser {
 	}
 }
 
+func (c *xwallAsyncCloser) markBusyLocked() {
+	if c.workers == 0 && c.fastClosers == 0 {
+		c.idle = make(chan struct{})
+	}
+}
+
+func (c *xwallAsyncCloser) maybeCloseIdleLocked() {
+	if c.workers == 0 && c.fastClosers == 0 && c.idle != nil {
+		close(c.idle)
+		c.idle = nil
+	}
+}
+
 func (c *xwallAsyncCloser) enqueue(adapters []C.ProxyAdapter) {
 	if len(adapters) == 0 {
 		return
 	}
+	var immediate []C.ProxyAdapter
 	c.mu.Lock()
 	taskCtx := c.drainCtx
 	for _, a := range adapters {
@@ -396,15 +415,37 @@ func (c *xwallAsyncCloser) enqueue(adapters []C.ProxyAdapter) {
 			continue
 		}
 		c.queued[a] = struct{}{}
+		if starter, ok := a.(xwallDrainStarter); ok {
+			if !starter.StartDrain() {
+				immediate = append(immediate, a)
+				continue
+			}
+		}
 		c.queue = append(c.queue, xwallCloseTask{adapter: a, ctx: taskCtx})
 	}
+	if len(immediate) > 0 {
+		c.markBusyLocked()
+		c.fastClosers++
+		go c.closeImmediate(immediate)
+	}
 	for c.workers < c.maxWork && c.workers < len(c.queue) {
-		if c.workers == 0 {
-			c.idle = make(chan struct{})
-		}
+		c.markBusyLocked()
 		c.workers++
 		go c.worker()
 	}
+	c.mu.Unlock()
+}
+
+func (c *xwallAsyncCloser) closeImmediate(adapters []C.ProxyAdapter) {
+	for _, ad := range adapters {
+		_ = ad.Close()
+		c.mu.Lock()
+		delete(c.queued, ad)
+		c.mu.Unlock()
+	}
+	c.mu.Lock()
+	c.fastClosers--
+	c.maybeCloseIdleLocked()
 	c.mu.Unlock()
 }
 
@@ -413,10 +454,7 @@ func (c *xwallAsyncCloser) worker() {
 		c.mu.Lock()
 		if len(c.queue) == 0 {
 			c.workers--
-			if c.workers == 0 && c.idle != nil {
-				close(c.idle)
-				c.idle = nil
-			}
+			c.maybeCloseIdleLocked()
 			c.mu.Unlock()
 			return
 		}

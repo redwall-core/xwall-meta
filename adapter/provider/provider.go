@@ -382,9 +382,19 @@ func NewInlineProvider(name string, payload []map[string]any, parser resource.Pa
 	return wrapper, nil
 }
 
+func (ip *inlineProvider) Close() error {
+	ip.mutex.Lock()
+	oldProxies := ip.proxies
+	ip.proxies = nil
+	ip.mutex.Unlock()
+	err := ip.baseProvider.Close()
+	closeEvictedXwallProxies(oldProxies, nil)
+	return err
+}
+
 func (ip *InlineProvider) Close() error {
 	runtime.SetFinalizer(ip, nil)
-	return ip.baseProvider.Close()
+	return ip.inlineProvider.Close()
 }
 
 // CompatibleProvider for auto gc

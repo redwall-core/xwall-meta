@@ -9,10 +9,10 @@ require (
 	github.com/dlclark/regexp2 v1.12.0
 	github.com/easytier/easytier/easytier-go v0.0.0-20261111015056-2abb1676b475
 	github.com/enfein/mieru/v3 v3.40.0
-	github.com/gobwas/ws v1.5.0
+	github.com/gobwas/ws v1.6.0
 	github.com/gofrs/uuid/v5 v5.4.0
 	github.com/golang/snappy v1.0.0
-	github.com/insomniacslk/dhcp v0.0.0-20250109001534-8abf58130905
+	github.com/insomniacslk/dhcp v0.0.0-20260719225207-c76316d4aa82
 	github.com/klauspost/compress v1.20.2
 	github.com/mdlayher/netlink v1.7.2
 	github.com/metacubex/age v0.0.0-20260603010618-28d156b4ea78
@@ -59,7 +59,7 @@ require (
 	github.com/openacid/low v0.1.21
 	github.com/oschwald/maxminddb-golang v1.12.0
 	github.com/rasky/go-lzo v0.0.0-20200203143853-96a758eda86e
-	github.com/redwall-core/xwall/v2 v2.1.0
+	github.com/redwall-core/xwall/v2 v2.1.1
 	github.com/samber/lo v1.53.0
 	github.com/sirupsen/logrus v1.9.4
 	github.com/stretchr/testify v1.12.1

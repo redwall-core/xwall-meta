@@ -108,10 +108,36 @@ type XwallOption struct {
 	UDP                   *bool             `proxy:"udp,omitempty"`
 }
 
+type xwallPermanentError struct {
+	err error
+}
+
+func (e *xwallPermanentError) Error() string {
+	return e.err.Error()
+}
+
+func (e *xwallPermanentError) Unwrap() error {
+	return e.err
+}
+
+func (e *xwallPermanentError) Permanent() bool {
+	return true
+}
+
+func wrapXwallDialError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if xwallclient.IsPermanentError(err) || errors.Is(err, xwallclient.ErrClientClosed) {
+		return &xwallPermanentError{err: err}
+	}
+	return err
+}
+
 // DialContext implements C.ProxyAdapter
 func (x *Xwall) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
 	if !x.acquireActive() {
-		return nil, xwallclient.ErrClientClosed
+		return nil, wrapXwallDialError(xwallclient.ErrClientClosed)
 	}
 	host := metadata.Host
 	if host == "" {
@@ -124,7 +150,7 @@ func (x *Xwall) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn
 	c, err := x.client.DialTCP(ctx, host, metadata.DstPort)
 	if err != nil {
 		x.releaseActive()
-		return nil, err
+		return nil, wrapXwallDialError(err)
 	}
 	return NewConn(&xwallTrackedConn{Conn: c, release: x.releaseActive}, x), nil
 }
@@ -135,12 +161,12 @@ func (x *Xwall) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 		return nil, errors.New("UDP is not supported")
 	}
 	if !x.acquireActive() {
-		return nil, xwallclient.ErrClientClosed
+		return nil, wrapXwallDialError(xwallclient.ErrClientClosed)
 	}
 	pc, err := x.client.OpenUDP(ctx)
 	if err != nil {
 		x.releaseActive()
-		return nil, err
+		return nil, wrapXwallDialError(err)
 	}
 	return NewPacketConn(N.NewThreadSafePacketConn(&xwallPacketConn{UDPConn: pc, release: x.releaseActive}), x), nil
 }
@@ -163,6 +189,16 @@ func (x *Xwall) Close() error {
 	}
 	x.drainMu.Unlock()
 	return x.client.Close()
+}
+
+// StartDrain marks x as draining so no new dials are accepted, and reports
+// whether any connections are currently active.
+func (x *Xwall) StartDrain() bool {
+	x.drainMu.Lock()
+	x.draining = true
+	hasActive := !x.closed && x.active > 0
+	x.drainMu.Unlock()
+	return hasActive
 }
 
 // DrainAndClose stops accepting new dials on x, waits for any in-flight TCP/UDP
@@ -404,11 +440,18 @@ func NewXwall(option XwallOption) (*Xwall, error) {
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 
+	clientServerAddr := addr
+	clientTLSCertSHA256 := option.TLSCertSHA256
+	if isXDrop {
+		clientServerAddr = ""
+		clientTLSCertSHA256 = ""
+	}
+
 	client, err := xwallclient.NewClient(xwallclient.Config{
 		Transport:             transport,
 		XDrop:                 xdropCfg,
 		XMine:                 xmineCfg,
-		ServerAddr:            addr,
+		ServerAddr:            clientServerAddr,
 		DownlinkAddr:          option.DownlinkAddr,
 		DownlinkSNI:           option.DownlinkSNI,
 		ServerPubKey:          publicKey,
@@ -424,7 +467,7 @@ func NewXwall(option XwallOption) (*Xwall, error) {
 		Cipher:                option.Cipher,
 		PoolSize:              option.PoolSize,
 		IdlePoolTimeout:       idlePoolTimeout,
-		TLSCertSHA256:         option.TLSCertSHA256,
+		TLSCertSHA256:         clientTLSCertSHA256,
 		DownlinkTLSCertSHA256: option.DownlinkTLSCertSHA256,
 		InsecureSkipVerify:    option.SkipCertVerify,
 		BaseDialer:            outbound.dialer.DialContext,

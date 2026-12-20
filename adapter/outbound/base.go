@@ -7,6 +7,7 @@ import (
 	"net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	N "github.com/metacubex/mihomo/common/net"
@@ -372,8 +373,18 @@ type AddRef interface {
 
 type autoCloseProxyAdapter struct {
 	ProxyAdapter
-	closeOnce sync.Once
-	closeErr  error
+	finalizerOnce sync.Once
+	closeOnce     sync.Once
+	closeErr      error
+	closed        atomic.Bool
+	drainOnce     sync.Once
+	drainErr      error
+}
+
+func (p *autoCloseProxyAdapter) clearFinalizer() {
+	p.finalizerOnce.Do(func() {
+		runtime.SetFinalizer(p, nil)
+	})
 }
 
 func (p *autoCloseProxyAdapter) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
@@ -401,24 +412,49 @@ func (p *autoCloseProxyAdapter) ListenPacketContext(ctx context.Context, metadat
 func (p *autoCloseProxyAdapter) Close() error {
 	p.closeOnce.Do(func() {
 		log.Debugln("Closing outdated proxy [%s]", p.Name())
-		runtime.SetFinalizer(p, nil)
+		p.clearFinalizer()
 		p.closeErr = p.ProxyAdapter.Close()
+		p.closed.Store(true)
 	})
 	return p.closeErr
 }
 
-// DrainAndClose forwards graceful drain to adapters that implement it,
-// falling back to Close otherwise.
-func (p *autoCloseProxyAdapter) DrainAndClose(ctx context.Context) error {
-	if drainer, ok := p.ProxyAdapter.(interface{ DrainAndClose(context.Context) error }); ok {
-		p.closeOnce.Do(func() {
-			log.Debugln("Draining outdated proxy [%s]", p.Name())
-			runtime.SetFinalizer(p, nil)
-			p.closeErr = drainer.DrainAndClose(ctx)
-		})
-		return p.closeErr
+// StartDrain forwards drain initiation to adapters that implement it.
+func (p *autoCloseProxyAdapter) StartDrain() bool {
+	if p.closed.Load() {
+		return false
 	}
-	return p.Close()
+	if starter, ok := p.ProxyAdapter.(interface{ StartDrain() bool }); ok {
+		return starter.StartDrain()
+	}
+	return false
+}
+
+// DrainAndClose forwards graceful drain to adapters that implement it,
+// falling back to Close otherwise. A concurrent Close() interrupts an active
+// DrainAndClose immediately without waiting for the drain grace period.
+func (p *autoCloseProxyAdapter) DrainAndClose(ctx context.Context) error {
+	drainer, ok := p.ProxyAdapter.(interface{ DrainAndClose(context.Context) error })
+	if !ok {
+		return p.Close()
+	}
+	if p.closed.Load() {
+		return p.Close()
+	}
+	p.drainOnce.Do(func() {
+		if p.closed.Load() {
+			p.drainErr = p.Close()
+			return
+		}
+		log.Debugln("Draining outdated proxy [%s]", p.Name())
+		p.clearFinalizer()
+		p.drainErr = drainer.DrainAndClose(ctx)
+		p.closeOnce.Do(func() {
+			p.closeErr = p.drainErr
+			p.closed.Store(true)
+		})
+	})
+	return p.drainErr
 }
 
 func NewAutoCloseProxyAdapter(adapter ProxyAdapter) ProxyAdapter {

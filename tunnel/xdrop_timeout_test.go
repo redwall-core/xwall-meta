@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync/atomic"
@@ -184,9 +185,7 @@ func TestRetryStopsImmediatelyOnPermanentAuthError(t *testing.T) {
 		err  error
 	}{
 		{"permanent_interface", stubPermanentErr{msg: "custom permanent failure"}},
-		{"xwall_permanent", errors.New("xwall carrier: permanent transport error: pin mismatch")},
-		{"xwall_auth_rejected", errors.New("xwall carrier: authentication rejected")},
-		{"xwall_http_404", errors.New("xwall h2: server rejected link with HTTP 404")},
+		{"wrapped_permanent_interface", fmt.Errorf("dial xwall: %w", stubPermanentErr{msg: "xwall h2: unexpected status 404"})},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

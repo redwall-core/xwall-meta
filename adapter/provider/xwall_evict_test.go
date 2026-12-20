@@ -117,3 +117,24 @@ func TestProxySetProviderCloseClosesXwall(t *testing.T) {
 	}
 	assertXwallClosedEventually(t, p, "closed provider xwall proxy")
 }
+
+func TestInlineProviderCloseClosesXwall(t *testing.T) {
+	p := newTestXwallProxy(t, "inline-close-a")
+	defer func() { _ = p.Close() }()
+
+	hc := NewHealthCheck([]C.Proxy{p}, "", 0, 0, false, nil)
+	ip := &inlineProvider{
+		baseProvider: baseProvider{
+			name:        "test-inline",
+			proxies:     []C.Proxy{p},
+			healthCheck: hc,
+		},
+		updateAt: time.Now(),
+	}
+	wrapper := &InlineProvider{ip}
+
+	if err := wrapper.Close(); err != nil {
+		t.Fatalf("InlineProvider.Close: %v", err)
+	}
+	assertXwallClosedEventually(t, p, "closed inline provider xwall proxy")
+}

@@ -110,6 +110,9 @@ func TestXwallURIParserCrossParityMatrix(t *testing.T) {
 		{"frag_ctrl_tab", h2Base + "#bad%09name", false},
 		{"frag_ctrl_del", h2Base + "#bad%7Fname", false},
 		{"frag_ctrl_c1", h2Base + "#bad%C2%85name", false},
+		{"frag_bidi_rlo_u202e", h2Base + "#node%E2%80%AEname", false},
+		{"frag_bidi_lri_u2066", h2Base + "#node%E2%81%A6name", false},
+		{"frag_xmine_bidi_rlo_u202e", xmBase + "#mc%E2%80%AEname", false},
 
 		// --- Explicit empty mc_ver & numeric bounds (MEDIUM-01) ---
 		{"xmine_mc_ver_empty_reject", xmBase + "&mc_ver=", false},
@@ -127,6 +130,8 @@ func TestXwallURIParserCrossParityMatrix(t *testing.T) {
 		{"xmine_mc_user_bad_char_space", xmBase + "&mc_user=bad%20name", false},
 		{"xmine_mc_host_slash", xmBase + "&mc_host=bad/host", false},
 		{"xmine_mc_host_space", xmBase + "&mc_host=bad%20host", false},
+		{"xmine_mc_host_bidi_rlo_u202e", xmBase + "&mc_host=play%E2%80%AE.example.com", false},
+		{"xmine_mc_host_bidi_lri_u2066", xmBase + "&mc_host=play%E2%81%A6.example.com", false},
 		{"xmine_mc_host_too_long", xmBase + "&mc_host=" + strings.Repeat("a", 256), false},
 		{"xmine_ul_mbps_too_low", xmBase + "&ul_mbps=0.4", false},
 		{"xmine_ul_mbps_too_high", xmBase + "&ul_mbps=1000.1", false},

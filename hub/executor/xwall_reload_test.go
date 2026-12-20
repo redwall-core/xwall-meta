@@ -462,7 +462,15 @@ func TestXwallAsyncCloserBoundsConcurrency(t *testing.T) {
 
 type mockDrainableXwallAdapter struct {
 	mockXwallAdapter
-	onDrain func(context.Context) error
+	onStartDrain func() bool
+	onDrain      func(context.Context) error
+}
+
+func (m *mockDrainableXwallAdapter) StartDrain() bool {
+	if m.onStartDrain != nil {
+		return m.onStartDrain()
+	}
+	return true
 }
 
 func (m *mockDrainableXwallAdapter) DrainAndClose(ctx context.Context) error {
@@ -571,4 +579,92 @@ func TestXwallAsyncCloserGracefulDrainAndShutdown(t *testing.T) {
 			t.Fatal("expected DrainAndClose context to be cancelled on wait()")
 		}
 	})
+}
+
+func TestXwallAsyncCloserNoHoLBlockingForIdleAdapters(t *testing.T) {
+	const numWorkers = 8
+	const numIdle = 10
+
+	closer := newXwallAsyncCloser(numWorkers)
+	closer.drainGrace = 60 * time.Second
+
+	allBusy := make(chan struct{}, numWorkers)
+	releaseBusy := make(chan struct{})
+	defer func() {
+		close(releaseBusy)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		closer.wait(ctx)
+	}()
+
+	busyAdapters := make([]C.ProxyAdapter, numWorkers)
+	for i := 0; i < numWorkers; i++ {
+		busyAdapters[i] = &mockDrainableXwallAdapter{
+			onStartDrain: func() bool { return true },
+			onDrain: func(ctx context.Context) error {
+				allBusy <- struct{}{}
+				select {
+				case <-releaseBusy:
+				case <-ctx.Done():
+				}
+				return nil
+			},
+		}
+	}
+	closer.enqueue(busyAdapters)
+
+	for i := 0; i < numWorkers; i++ {
+		select {
+		case <-allBusy:
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for busy drain worker %d/%d", i+1, numWorkers)
+		}
+	}
+
+	// Enqueue 10 idle adapters while all 8 drain workers are occupied with 60s drains,
+	// plus 1 active adapter that must be marked draining immediately on enqueue.
+	var queuedActiveDraining atomic.Bool
+	queuedActive := &mockDrainableXwallAdapter{
+		onStartDrain: func() bool {
+			queuedActiveDraining.Store(true)
+			return true
+		},
+		onDrain: func(ctx context.Context) error {
+			return nil
+		},
+	}
+
+	var idleClosed atomic.Int32
+	idleDone := make(chan struct{})
+	idleAdapters := make([]C.ProxyAdapter, 0, numIdle+1)
+	for i := 0; i < numIdle; i++ {
+		idleAdapters = append(idleAdapters, &mockDrainableXwallAdapter{
+			mockXwallAdapter: mockXwallAdapter{
+				onClose: func() error {
+					if idleClosed.Add(1) == numIdle {
+						close(idleDone)
+					}
+					return nil
+				},
+			},
+			onStartDrain: func() bool { return false },
+		})
+	}
+	idleAdapters = append(idleAdapters, queuedActive)
+
+	start := time.Now()
+	closer.enqueue(idleAdapters)
+
+	if !queuedActiveDraining.Load() {
+		t.Fatal("active adapter enqueued behind 8 busy workers was not immediately marked draining")
+	}
+
+	select {
+	case <-idleDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("idle adapters blocked behind busy drain workers: only %d/%d closed", idleClosed.Load(), numIdle)
+	}
+	if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
+		t.Fatalf("10 idle adapters took %v to close behind 8 busy workers, want < 100ms", elapsed)
+	}
 }
